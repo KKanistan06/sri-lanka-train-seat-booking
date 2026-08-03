@@ -1,4 +1,4 @@
-import { IsDateString, IsInt } from 'class-validator';
+import { IsDateString, IsIn, IsInt, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 
 export class CreateTripDto {
@@ -9,4 +9,26 @@ export class CreateTripDto {
   @ApiProperty({ example: '2026-08-20' })
   @IsDateString()
   departureDate!: string;
+
+  @ApiProperty({ example: 'Northern Reference Express', required: false })
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  trainName?: string;
+
+  @ApiProperty({ example: 'NORTH-101', required: false })
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  serviceCode?: string;
+
+  @ApiProperty({ example: '06:00', required: false })
+  @IsOptional()
+  @Matches(/^([01]\d|2[0-3]):[0-5]\d$/)
+  departureTime?: string;
+
+  @ApiProperty({ enum: ['forward', 'reverse'], required: false })
+  @IsOptional()
+  @IsIn(['forward', 'reverse'])
+  direction?: 'forward' | 'reverse';
 }

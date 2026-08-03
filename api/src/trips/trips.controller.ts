@@ -18,6 +18,7 @@ import { AvailabilityQueryDto } from './dto/availability-query.dto';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { AuthenticatedUser } from '../auth/jwt.strategy';
 import { AuditService } from '../audit/audit.service';
+import { SearchJourneysDto } from './dto/search-journeys.dto';
 
 @ApiTags('trips')
 @Controller('trips')
@@ -32,18 +33,27 @@ export class TripsController {
     return this.tripsService.listTrips(routeId ? Number(routeId) : undefined);
   }
 
+  @Get('search')
+  searchJourneys(@Query() query: SearchJourneysDto) {
+    return this.tripsService.searchJourneys(query);
+  }
+
   @Post()
   @ApiBearerAuth()
   @Roles('admin')
   @UseGuards(JwtAuthGuard, RolesGuard)
   async createTrip(@CurrentUser() user: AuthenticatedUser, @Body() dto: CreateTripDto) {
-    const trip = await this.tripsService.createTrip(dto.routeId, dto.departureDate);
+    const trip = await this.tripsService.createTrip(dto);
     await this.audit.record({
       actorId: user.id,
       action: 'trip.create',
       entityType: 'trip',
       entityId: trip.id,
-      metadata: { routeId: dto.routeId, departureDate: dto.departureDate },
+      metadata: {
+        routeId: dto.routeId,
+        departureDate: dto.departureDate,
+        trainName: dto.trainName ?? 'Scheduled Service',
+      },
     });
     return trip;
   }
@@ -53,6 +63,11 @@ export class TripsController {
     @Param('tripId', ParseUUIDPipe) tripId: string,
     @Query() query: AvailabilityQueryDto,
   ) {
-    return this.tripsService.getAvailability(tripId, query.origin, query.destination);
+    return this.tripsService.getAvailability(
+      tripId,
+      query.origin,
+      query.destination,
+      query.travelClass,
+    );
   }
 }
