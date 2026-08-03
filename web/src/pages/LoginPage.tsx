@@ -1,11 +1,11 @@
 import { FormEvent, useState } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
+import { Link, useLocation } from 'wouter';
 import { useAuth } from '../hooks/useAuth';
 import { ApiError } from '../api/client';
 
 export function LoginPage() {
   const { login } = useAuth();
-  const navigate = useNavigate();
+  const [, navigate] = useLocation();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -30,8 +30,9 @@ export function LoginPage() {
       <h1 className="text-lg font-semibold mb-4">Log in</h1>
       <form onSubmit={handleSubmit} className="space-y-4">
         <div>
-          <label className="block text-sm text-slate-600 mb-1">Email</label>
+          <label htmlFor="login-email" className="block text-sm text-slate-600 mb-1">Email</label>
           <input
+            id="login-email"
             type="email"
             required
             autoComplete="email"
@@ -41,8 +42,9 @@ export function LoginPage() {
           />
         </div>
         <div>
-          <label className="block text-sm text-slate-600 mb-1">Password</label>
+          <label htmlFor="login-password" className="block text-sm text-slate-600 mb-1">Password</label>
           <input
+            id="login-password"
             type="password"
             required
             autoComplete="current-password"
@@ -51,7 +53,7 @@ export function LoginPage() {
             className="w-full border border-slate-300 rounded-md px-3 py-2 text-sm"
           />
         </div>
-        {error && <p className="text-sm text-red-600">{error}</p>}
+        {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
         <button
           type="submit"
           disabled={submitting}

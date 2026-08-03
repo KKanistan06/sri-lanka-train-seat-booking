@@ -6,6 +6,14 @@ import { ApiError } from '../api/client';
 const fieldClass =
   'block w-full min-w-0 border border-slate-300 rounded-md px-3 py-2 text-sm bg-white disabled:bg-slate-100';
 
+function formatScheduleDateTime(value: string) {
+  return new Intl.DateTimeFormat('en-LK', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+    timeZone: 'Asia/Colombo',
+  }).format(new Date(value));
+}
+
 export function AdminDashboardPage() {
   const queryClient = useQueryClient();
   const [routeId, setRouteId] = useState<number | ''>('');
@@ -13,8 +21,11 @@ export function AdminDashboardPage() {
   const [departureDate, setDepartureDate] = useState('');
   const [trainName, setTrainName] = useState('');
   const [departureTime, setDepartureTime] = useState('08:00');
+  const [arrivalTime, setArrivalTime] = useState('12:00');
   const [direction, setDirection] = useState<'forward' | 'reverse'>('forward');
   const [scheduleMessage, setScheduleMessage] = useState<string | null>(null);
+  const [revenuePage, setRevenuePage] = useState(1);
+  const [revenuePageSize, setRevenuePageSize] = useState(10);
 
   const routesQuery = useQuery({ queryKey: ['routes'], queryFn: api.listRoutes });
   const summaryQuery = useQuery({ queryKey: ['admin-summary'], queryFn: api.getAdminSummary });
@@ -25,8 +36,14 @@ export function AdminDashboardPage() {
     enabled: routeId !== '',
   });
   const revenueQuery = useQuery({
-    queryKey: ['revenue', routeId],
-    queryFn: () => api.getRevenue(routeId === '' ? undefined : routeId),
+    queryKey: ['revenue', routeId, revenuePage, revenuePageSize],
+    queryFn: () =>
+      api.getRevenue({
+        routeId: routeId === '' ? undefined : routeId,
+        page: revenuePage,
+        pageSize: revenuePageSize,
+      }),
+    placeholderData: (previous) => previous,
   });
   const occupancyQuery = useQuery({
     queryKey: ['occupancy', tripId],
@@ -41,6 +58,7 @@ export function AdminDashboardPage() {
         departureDate,
         trainName,
         departureTime,
+        arrivalTime,
         direction,
       }),
     onSuccess: async () => {
@@ -77,10 +95,7 @@ export function AdminDashboardPage() {
     }));
   }, [occupancyQuery.data]);
 
-  const totalRevenue = (revenueQuery.data ?? []).reduce(
-    (total, row) => total + Number(row.revenue),
-    0,
-  );
+  const totalRevenue = Number(revenueQuery.data?.totalRevenue ?? 0);
   const today = new Date().toISOString().slice(0, 10);
 
   const submitTrip = (event: FormEvent) => {
@@ -90,7 +105,7 @@ export function AdminDashboardPage() {
   };
 
   return (
-    <main className="max-w-5xl mx-auto px-4 py-8 space-y-7">
+    <main className="max-w-6xl mx-auto px-4 py-8 space-y-7">
       <header>
         <h1 className="text-xl font-semibold text-slate-800">Admin dashboard</h1>
         <p className="text-sm text-slate-500 mt-2">
@@ -118,34 +133,6 @@ export function AdminDashboardPage() {
         ))}
       </section>
 
-      <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
-        <h2 className="font-medium text-slate-800">Network catalogue</h2>
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[680px] text-sm">
-            <thead>
-              <tr className="text-left text-slate-500 border-b border-slate-200">
-                <th className="py-2 pr-4">Code</th>
-                <th className="py-2 pr-4">Route</th>
-                <th className="py-2 pr-4">Stations</th>
-                <th className="py-2 pr-4">Future trips</th>
-                <th className="py-2">Data status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {summaryQuery.data?.routes.map((route) => (
-                <tr key={route.routeId} className="border-b border-slate-100">
-                  <td className="py-2 pr-4">{route.code ?? '—'}</td>
-                  <td className="py-2 pr-4">{route.routeName}</td>
-                  <td className="py-2 pr-4">{route.stationCount}</td>
-                  <td className="py-2 pr-4">{route.scheduledTripCount}</td>
-                  <td className="py-2">{route.isReferenceData ? 'Reference' : 'Operational'}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
       <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-5">
         <h2 className="font-medium text-slate-800">Schedule and occupancy</h2>
 
@@ -160,6 +147,7 @@ export function AdminDashboardPage() {
               onChange={(event) => {
                 setRouteId(event.target.value === '' ? '' : Number(event.target.value));
                 setTripId('');
+                setRevenuePage(1);
                 setScheduleMessage(null);
               }}
               className={fieldClass}
@@ -187,7 +175,8 @@ export function AdminDashboardPage() {
               <option value="">Select a trip…</option>
               {tripsQuery.data?.map((trip) => (
                 <option key={trip.id} value={trip.id}>
-                  {trip.departureDate} — {trip.trainName} ({trip.status})
+                  {trip.trainName} — {trip.serviceFrom} to {trip.serviceTo} —{' '}
+                  {formatScheduleDateTime(trip.departureAt)}
                 </option>
               ))}
             </select>
@@ -196,41 +185,47 @@ export function AdminDashboardPage() {
 
         <form onSubmit={submitTrip} className="space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="min-w-0">
-            <label htmlFor="departure-date" className="block text-sm text-slate-600 mb-2">
-              New trip departure date
-            </label>
-            <input
-              id="departure-date"
-              type="date"
-              min={today}
-              required
-              value={departureDate}
-              onChange={(event) => setDepartureDate(event.target.value)}
-              className={fieldClass}
-            />
-          </div>
-          <div className="min-w-0">
-            <label htmlFor="train-name" className="block text-sm text-slate-600 mb-2">
-              Train name
-            </label>
-            <input id="train-name" required maxLength={120} value={trainName} onChange={(event) => setTrainName(event.target.value)} className={fieldClass} />
-          </div>
-          <div className="min-w-0">
-            <label htmlFor="departure-time" className="block text-sm text-slate-600 mb-2">
-              Starting time
-            </label>
-            <input id="departure-time" type="time" required value={departureTime} onChange={(event) => setDepartureTime(event.target.value)} className={fieldClass} />
-          </div>
-          <div className="min-w-0">
-            <label htmlFor="direction" className="block text-sm text-slate-600 mb-2">
-              Direction
-            </label>
-            <select id="direction" value={direction} onChange={(event) => setDirection(event.target.value as 'forward' | 'reverse')} className={fieldClass}>
-              <option value="forward">Forward</option>
-              <option value="reverse">Reverse</option>
-            </select>
-          </div>
+            <div className="min-w-0">
+              <label htmlFor="departure-date" className="block text-sm text-slate-600 mb-2">
+                Departure date
+              </label>
+              <input
+                id="departure-date"
+                type="date"
+                min={today}
+                required
+                value={departureDate}
+                onChange={(event) => setDepartureDate(event.target.value)}
+                className={fieldClass}
+              />
+            </div>
+            <div className="min-w-0">
+              <label htmlFor="train-name" className="block text-sm text-slate-600 mb-2">
+                Train name
+              </label>
+              <input id="train-name" required maxLength={120} value={trainName} onChange={(event) => setTrainName(event.target.value)} className={fieldClass} />
+            </div>
+            <div className="min-w-0">
+              <label htmlFor="departure-time" className="block text-sm text-slate-600 mb-2">
+                Starting-point departure time
+              </label>
+              <input id="departure-time" type="time" required value={departureTime} onChange={(event) => setDepartureTime(event.target.value)} className={fieldClass} />
+            </div>
+            <div className="min-w-0">
+              <label htmlFor="arrival-time" className="block text-sm text-slate-600 mb-2">
+                Destination arrival time
+              </label>
+              <input id="arrival-time" type="time" required value={arrivalTime} onChange={(event) => setArrivalTime(event.target.value)} className={fieldClass} />
+            </div>
+            <div className="min-w-0">
+              <label htmlFor="direction" className="block text-sm text-slate-600 mb-2">
+                Direction
+              </label>
+              <select id="direction" value={direction} onChange={(event) => setDirection(event.target.value as 'forward' | 'reverse')} className={fieldClass}>
+                <option value="forward">Route start → route end</option>
+                <option value="reverse">Route end → route start</option>
+              </select>
+            </div>
           </div>
           <button
             type="submit"
@@ -241,6 +236,47 @@ export function AdminDashboardPage() {
           </button>
         </form>
         {scheduleMessage && <p className="text-sm text-slate-600">{scheduleMessage}</p>}
+
+        {routeId !== '' && (
+          <div className="space-y-3">
+            <h3 className="text-sm font-medium text-slate-700">Scheduled trains</h3>
+            {tripsQuery.isLoading ? (
+              <p className="text-sm text-slate-500">Loading schedules…</p>
+            ) : tripsQuery.data?.length ? (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[900px] text-sm">
+                  <thead>
+                    <tr className="text-left text-slate-500 border-b border-slate-200">
+                      <th className="py-2 pr-4">Train</th>
+                      <th className="py-2 pr-4">From</th>
+                      <th className="py-2 pr-4">To</th>
+                      <th className="py-2 pr-4">Departure</th>
+                      <th className="py-2 pr-4">Arrival</th>
+                      <th className="py-2">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {tripsQuery.data.map((trip) => (
+                      <tr key={trip.id} className="border-b border-slate-100">
+                        <td className="py-2 pr-4">
+                          <span className="font-medium text-slate-800">{trip.trainName}</span>
+                          <span className="block text-xs text-slate-500">{trip.serviceCode ?? 'No service code'}</span>
+                        </td>
+                        <td className="py-2 pr-4">{trip.serviceFrom}</td>
+                        <td className="py-2 pr-4">{trip.serviceTo}</td>
+                        <td className="py-2 pr-4">{formatScheduleDateTime(trip.departureAt)}</td>
+                        <td className="py-2 pr-4">{formatScheduleDateTime(trip.arrivalAt)}</td>
+                        <td className="py-2 capitalize">{trip.status}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p className="text-sm text-slate-500">No schedules are configured for this route.</p>
+            )}
+          </div>
+        )}
 
         {tripId === '' ? (
           <p className="text-sm text-slate-500">Select a trip to view reserved-seat occupancy.</p>
@@ -274,33 +310,91 @@ export function AdminDashboardPage() {
 
       <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
         <div>
-          <h2 className="font-medium text-slate-800">Revenue</h2>
+          <h2 className="font-medium text-slate-800">Train-wise revenue</h2>
           <p className="text-sm text-slate-500 mt-1">
-            Selected route total, confirmed bookings only: LKR {totalRevenue.toFixed(2)}
+            Filtered total from confirmed seat bookings: LKR {totalRevenue.toFixed(2)}
           </p>
         </div>
+        {revenueQuery.isError && (
+          <p className="text-sm text-red-600">Unable to load train-wise revenue.</p>
+        )}
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[620px] text-sm">
+          <table className="w-full min-w-[900px] text-sm">
             <thead>
               <tr className="text-left text-slate-500 border-b border-slate-200">
-                <th className="py-2 pr-4">Route</th>
+                <th className="py-2 pr-4">Train</th>
+                <th className="py-2 pr-4">Direction</th>
                 <th className="py-2 pr-4">Departure</th>
-                <th className="py-2 pr-4">Bookings</th>
+                <th className="py-2 pr-4">Reservations</th>
+                <th className="py-2 pr-4">Seats sold</th>
                 <th className="py-2">Revenue (LKR)</th>
               </tr>
             </thead>
             <tbody>
-              {revenueQuery.data?.map((row) => (
-                <tr key={`${row.routeId}-${row.departureDate}`} className="border-b border-slate-100">
-                  <td className="py-2 pr-4">{row.routeName}</td>
-                  <td className="py-2 pr-4">{row.departureDate}</td>
-                  <td className="py-2 pr-4">{row.bookingsCount}</td>
+              {revenueQuery.isLoading ? (
+                <tr><td colSpan={6} className="py-4 text-slate-500">Loading revenue…</td></tr>
+              ) : revenueQuery.data?.items.length === 0 ? (
+                <tr><td colSpan={6} className="py-4 text-slate-500">No confirmed booking revenue is available.</td></tr>
+              ) : revenueQuery.data?.items.map((row) => (
+                <tr key={row.tripId} className="border-b border-slate-100">
+                  <td className="py-2 pr-4">
+                    <span className="font-medium text-slate-800">{row.trainName}</span>
+                    <span className="block text-xs text-slate-500">{row.serviceCode ?? row.routeName}</span>
+                  </td>
+                  <td className="py-2 pr-4">{row.serviceFrom} → {row.serviceTo}</td>
+                  <td className="py-2 pr-4">{formatScheduleDateTime(row.departureAt)}</td>
+                  <td className="py-2 pr-4">{row.reservationsCount}</td>
+                  <td className="py-2 pr-4">{row.seatsSold}</td>
                   <td className="py-2">{row.revenue}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
+        {revenueQuery.data && (
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 text-sm">
+            <div className="flex items-center gap-2">
+              <label htmlFor="revenue-page-size" className="text-slate-600">Rows per page</label>
+              <select
+                id="revenue-page-size"
+                value={revenuePageSize}
+                onChange={(event) => {
+                  setRevenuePageSize(Number(event.target.value));
+                  setRevenuePage(1);
+                }}
+                className="border border-slate-300 rounded-md px-2 py-1 bg-white"
+              >
+                {[10, 20, 50].map((size) => <option key={size} value={size}>{size}</option>)}
+              </select>
+              <span className="text-slate-500">{revenueQuery.data.total} trains</span>
+            </div>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                disabled={revenuePage <= 1 || revenueQuery.isFetching}
+                onClick={() => setRevenuePage((page) => Math.max(1, page - 1))}
+                className="border border-slate-300 rounded-md px-3 py-1 disabled:opacity-50"
+              >
+                Previous
+              </button>
+              <span className="text-slate-600">
+                Page {revenueQuery.data.page} of {Math.max(1, revenueQuery.data.totalPages)}
+              </span>
+              <button
+                type="button"
+                disabled={
+                  revenueQuery.data.totalPages === 0 ||
+                  revenuePage >= revenueQuery.data.totalPages ||
+                  revenueQuery.isFetching
+                }
+                onClick={() => setRevenuePage((page) => page + 1)}
+                className="border border-slate-300 rounded-md px-3 py-1 disabled:opacity-50"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        )}
       </section>
 
       <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">

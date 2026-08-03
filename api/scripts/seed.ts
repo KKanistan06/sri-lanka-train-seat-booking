@@ -15,12 +15,15 @@ const UNRESERVED_COACHES = 5;
 const SEATS_PER_RESERVED_COACH = 48;
 const REFERENCE_FARE_PER_SEGMENT_LKR = '100.00';
 const REFERENCE_DAYS_AHEAD = 14;
-const MINUTES_BETWEEN_REFERENCE_STOPS = 15;
 
 const NETWORK_REPORT_SOURCE =
   'https://www.railway.gov.lk/web/images/pdf/admin%20report_2023.pdf';
 const STATION_DIRECTORY_SOURCE =
   'https://www.railway.gov.lk/web/index.php?Itemid=191&id=165&lang=en&option=com_content&view=article';
+const RESERVATION_TIMETABLE_SOURCE =
+  'https://www.railway.gov.lk/web/images/pdf/seat_reservation_info.pdf';
+const TRAIN_CONSIST_TIMETABLE_SOURCE =
+  'https://www.railway.gov.lk/web/images/pdf/srsf_8171/bidding%20document%20_%20slr%20website.pdf';
 
 interface StationSeed {
   name: string;
@@ -33,6 +36,16 @@ interface RouteSeed {
   name: string;
   legacyName?: string;
   stations: StationSeed[];
+}
+
+interface ServiceSeed {
+  serviceCode: string;
+  trainName: string;
+  direction: 'forward' | 'reverse';
+  departureTime: string;
+  arrivalTime: string;
+  arrivalDayOffset?: number;
+  operatingDays?: number[];
 }
 
 const station = (name: string, distanceKm: number | null = null): StationSeed => ({
@@ -204,24 +217,25 @@ const ROUTES: RouteSeed[] = [
   },
   {
     code: 'KV',
-    name: 'Kelani Valley Line: Maradana - Avissawella',
+    name: 'Kelani Valley Line: Colombo Fort - Avissawella',
     stations: [
-      station('Maradana', 0),
-      station('Baseline Road', 4),
-      station('Cotta Road', 5),
-      station('Narahenpita', 8),
-      station('Kirulapone', 9),
-      station('Nugegoda', 11),
-      station('Maharagama', 16),
-      station('Kottawa', 21),
-      station('Homagama', 27),
-      station('Godagama', 30),
-      station('Meegoda', 32),
-      station('Padukka', 37),
-      station('Waga', 46),
-      station('Kosgama', 51),
-      station('Puwakpitiya', 57),
-      station('Avissawella', 61),
+      station('Colombo Fort', 0),
+      station('Maradana', 2),
+      station('Baseline Road', 6),
+      station('Cotta Road', 7),
+      station('Narahenpita', 10),
+      station('Kirulapone', 11),
+      station('Nugegoda', 13),
+      station('Maharagama', 18),
+      station('Kottawa', 23),
+      station('Homagama', 29),
+      station('Godagama', 32),
+      station('Meegoda', 34),
+      station('Padukka', 39),
+      station('Waga', 48),
+      station('Kosgama', 53),
+      station('Puwakpitiya', 59),
+      station('Avissawella', 63),
     ],
   },
   {
@@ -249,7 +263,156 @@ const ROUTES: RouteSeed[] = [
   },
 ];
 
+/**
+ * Named services and endpoint times transcribed from Sri Lanka Railways'
+ * published reservation and train-consist timetables. Only services whose complete route
+ * endpoints match a configured corridor are seeded. Intermediate times are
+ * reference estimates between the official endpoint times; a live deployment
+ * must replace them with the approved operational schedule feed.
+ */
+const SERVICES_BY_ROUTE: Record<string, ServiceSeed[]> = {
+  MAIN: [
+    {
+      serviceCode: '1005',
+      trainName: 'Podi Menike',
+      direction: 'forward',
+      departureTime: '05:55',
+      arrivalTime: '16:06',
+    },
+    {
+      serviceCode: '1006',
+      trainName: 'Podi Menike',
+      direction: 'reverse',
+      departureTime: '08:30',
+      arrivalTime: '18:57',
+    },
+  ],
+  NORTHERN: [
+    {
+      serviceCode: '4077',
+      trainName: 'Yal Devi',
+      direction: 'forward',
+      departureTime: '05:45',
+      arrivalTime: '11:52',
+    },
+    {
+      serviceCode: '4078',
+      trainName: 'Yal Devi',
+      direction: 'reverse',
+      departureTime: '12:35',
+      arrivalTime: '18:39',
+    },
+  ],
+  BATTICALOA: [
+    {
+      serviceCode: '6011',
+      trainName: 'Udaya Devi',
+      direction: 'forward',
+      departureTime: '06:30',
+      arrivalTime: '14:45',
+    },
+    {
+      serviceCode: '6012',
+      trainName: 'Udaya Devi',
+      direction: 'reverse',
+      departureTime: '06:10',
+      arrivalTime: '15:15',
+    },
+  ],
+  TRINCOMALEE: [
+    {
+      serviceCode: '7083',
+      trainName: 'Night Mail',
+      direction: 'forward',
+      departureTime: '19:00',
+      arrivalTime: '05:30',
+      arrivalDayOffset: 1,
+    },
+    {
+      serviceCode: '7084',
+      trainName: 'Night Mail',
+      direction: 'reverse',
+      departureTime: '19:00',
+      arrivalTime: '03:15',
+      arrivalDayOffset: 1,
+    },
+  ],
+  COAST: [
+    {
+      serviceCode: '8005',
+      trainName: 'Beliatta Service',
+      direction: 'forward',
+      departureTime: '14:15',
+      arrivalTime: '18:46',
+    },
+    {
+      serviceCode: '8057',
+      trainName: 'Galu Kumari',
+      direction: 'reverse',
+      departureTime: '05:20',
+      arrivalTime: '09:38',
+    },
+  ],
+  KV: [
+    {
+      serviceCode: '9255',
+      trainName: 'Sithawaka Odyssey',
+      direction: 'forward',
+      departureTime: '07:15',
+      arrivalTime: '09:23',
+      operatingDays: [0],
+    },
+    {
+      serviceCode: '9655',
+      trainName: 'Sithawaka Odyssey',
+      direction: 'reverse',
+      departureTime: '17:25',
+      arrivalTime: '19:40',
+      operatingDays: [0],
+    },
+  ],
+  TALAIMANNAR: [
+    {
+      serviceCode: '5003',
+      trainName: 'Talaimannar Intercity',
+      direction: 'forward',
+      departureTime: '15:45',
+      arrivalTime: '22:21',
+    },
+    {
+      serviceCode: '5004',
+      trainName: 'Talaimannar Intercity',
+      direction: 'reverse',
+      departureTime: '04:10',
+      arrivalTime: '10:21',
+    },
+  ],
+  PUTTALAM: [
+    {
+      serviceCode: '425',
+      trainName: 'Puttalam Service',
+      direction: 'forward',
+      departureTime: '17:25',
+      arrivalTime: '21:21',
+    },
+    {
+      serviceCode: '808',
+      trainName: 'Puttalam Service',
+      direction: 'reverse',
+      departureTime: '05:50',
+      arrivalTime: '08:10',
+    },
+  ],
+};
+
 async function upsertRoute(client: PoolClient, routeSeed: RouteSeed): Promise<number> {
+  const dataSource = [
+    NETWORK_REPORT_SOURCE,
+    STATION_DIRECTORY_SOURCE,
+    ...(SERVICES_BY_ROUTE[routeSeed.code]?.length
+      ? [RESERVATION_TIMETABLE_SOURCE, TRAIN_CONSIST_TIMETABLE_SOURCE]
+      : []),
+  ].join(' | ');
   let route = (
     await client.query<{ id: number }>('SELECT id FROM routes WHERE code = $1', [routeSeed.code])
   ).rows[0];
@@ -268,7 +431,7 @@ async function upsertRoute(client: PoolClient, routeSeed: RouteSeed): Promise<nu
         `INSERT INTO routes (name, code, data_source, is_reference_data)
          VALUES ($1, $2, $3, true)
          RETURNING id`,
-        [routeSeed.name, routeSeed.code, `${NETWORK_REPORT_SOURCE} | ${STATION_DIRECTORY_SOURCE}`],
+        [routeSeed.name, routeSeed.code, dataSource],
       )
     ).rows[0];
   } else {
@@ -280,7 +443,7 @@ async function upsertRoute(client: PoolClient, routeSeed: RouteSeed): Promise<nu
         route.id,
         routeSeed.name,
         routeSeed.code,
-        `${NETWORK_REPORT_SOURCE} | ${STATION_DIRECTORY_SOURCE}`,
+        dataSource,
       ],
     );
   }
@@ -288,26 +451,23 @@ async function upsertRoute(client: PoolClient, routeSeed: RouteSeed): Promise<nu
   return route.id;
 }
 
-function scheduledTime(date: string, startMinutes: number, stopOrder: number): string {
-  const value = new Date(`${date}T00:00:00+05:30`);
-  value.setUTCMinutes(
-    value.getUTCMinutes() + startMinutes + stopOrder * MINUTES_BETWEEN_REFERENCE_STOPS,
-  );
-  return value.toISOString();
+function serviceDateTime(date: string, time: string, dayOffset = 0): Date {
+  const value = new Date(`${date}T${time}:00+05:30`);
+  value.setUTCDate(value.getUTCDate() + dayOffset);
+  return value;
 }
 
-async function seedReferenceTrip(
+function operatesOn(service: ServiceSeed, date: string): boolean {
+  if (!service.operatingDays) return true;
+  return service.operatingDays.includes(serviceDateTime(date, '12:00').getUTCDay());
+}
+
+async function seedScheduledTrip(
   client: PoolClient,
   routeId: number,
-  routeSeed: RouteSeed,
   departureDate: string,
-  direction: 'forward' | 'reverse',
+  service: ServiceSeed,
 ) {
-  const directionCode = direction === 'forward' ? 'FWD' : 'REV';
-  const serviceCode = `${routeSeed.code}-${directionCode}`;
-  const trainName = `${routeSeed.code} Reference ${direction === 'forward' ? 'Outbound' : 'Return'}`;
-  const startMinutes = direction === 'forward' ? 5 * 60 + 30 : 13 * 60 + 30;
-
   const tripResult = await client.query<{ id: string }>(
     `INSERT INTO trips (route_id, departure_date, status, train_name, service_code)
      VALUES ($1, $2, 'scheduled', $3, $4)
@@ -315,7 +475,7 @@ async function seedReferenceTrip(
        WHERE service_code IS NOT NULL
      DO UPDATE SET train_name = EXCLUDED.train_name, status = 'scheduled'
      RETURNING id`,
-    [routeId, departureDate, trainName, serviceCode],
+    [routeId, departureDate, service.trainName, service.serviceCode],
   );
   const tripId = tripResult.rows[0].id;
 
@@ -324,15 +484,25 @@ async function seedReferenceTrip(
     [routeId],
   );
   const orderedStations =
-    direction === 'forward' ? stationRows.rows : [...stationRows.rows].reverse();
+    service.direction === 'forward' ? stationRows.rows : [...stationRows.rows].reverse();
+  const serviceDeparture = serviceDateTime(departureDate, service.departureTime);
+  const serviceArrival = serviceDateTime(
+    departureDate,
+    service.arrivalTime,
+    service.arrivalDayOffset ?? 0,
+  );
+  if (serviceArrival.getTime() <= serviceDeparture.getTime()) {
+    throw new Error(`Service ${service.serviceCode} must arrive after it departs`);
+  }
+  const durationMs = serviceArrival.getTime() - serviceDeparture.getTime();
 
   for (let stopOrder = 0; stopOrder < orderedStations.length; stopOrder++) {
     const current = orderedStations[stopOrder];
-    const arrival = scheduledTime(departureDate, startMinutes, stopOrder);
+    const progress = stopOrder / Math.max(1, orderedStations.length - 1);
+    const arrival = new Date(serviceDeparture.getTime() + Math.round(durationMs * progress));
+    const isFirst = stopOrder === 0;
     const isLast = stopOrder === orderedStations.length - 1;
-    const departure = isLast
-      ? arrival
-      : scheduledTime(departureDate, startMinutes + 2, stopOrder);
+    const departure = isFirst || isLast ? arrival : new Date(arrival.getTime() + 2 * 60_000);
     await client.query(
       `INSERT INTO trip_stop_times (
          trip_id, station_id, stop_order, scheduled_arrival, scheduled_departure
@@ -341,7 +511,7 @@ async function seedReferenceTrip(
          stop_order = EXCLUDED.stop_order,
          scheduled_arrival = EXCLUDED.scheduled_arrival,
          scheduled_departure = EXCLUDED.scheduled_departure`,
-      [tripId, current.id, stopOrder, arrival, departure],
+      [tripId, current.id, stopOrder, arrival.toISOString(), departure.toISOString()],
     );
   }
 }
@@ -411,68 +581,73 @@ async function seedRoute(client: PoolClient, routeSeed: RouteSeed, tripDates: st
     );
   }
 
+  const services = SERVICES_BY_ROUTE[routeSeed.code] ?? [];
+  let scheduledTripCount = 0;
   for (const departureDate of tripDates) {
-    await seedReferenceTrip(client, routeId, routeSeed, departureDate, 'forward');
-    await seedReferenceTrip(client, routeId, routeSeed, departureDate, 'reverse');
+    for (const service of services) {
+      if (!operatesOn(service, departureDate)) continue;
+      await seedScheduledTrip(client, routeId, departureDate, service);
+      scheduledTripCount += 1;
+    }
   }
 
   console.log(
-    `[seed] ${routeSeed.code}: ${routeSeed.stations.length} stations, ${tripDates.length * 2} reference trips`,
+    `[seed] ${routeSeed.code}: ${routeSeed.stations.length} stations, ${scheduledTripCount} scheduled trips`,
   );
 }
 
-async function seedLocalUsers(client: PoolClient) {
-  if (process.env.SEED_DEMO_USERS !== 'true') {
-    console.log('[seed] demo users disabled');
+async function seedAdminAccount(client: PoolClient) {
+  if (process.env.SEED_ADMIN_ACCOUNT !== 'true') {
+    console.log('[seed] local administrator provisioning disabled');
     return;
   }
   if (process.env.NODE_ENV === 'production') {
-    throw new Error('Refusing to seed demo users in production');
+    throw new Error('Refusing to seed a local administrator in production');
   }
 
-  const users: Array<{ email?: string; password?: string; role: 'admin' | 'passenger' }> = [
-    {
-      email: process.env.SEED_ADMIN_EMAIL,
-      password: process.env.SEED_ADMIN_PASSWORD,
-      role: 'admin',
-    },
-    {
-      email: process.env.SEED_PASSENGER_EMAIL,
-      password: process.env.SEED_PASSENGER_PASSWORD,
-      role: 'passenger',
-    },
-  ];
-
-  for (const user of users) {
-    if (!user.email || !user.password || user.password.length < 12) {
-      throw new Error(`A local ${user.role} seed email and password of at least 12 characters are required`);
-    }
-    const email = user.email.trim().toLowerCase();
-    const hash = await bcrypt.hash(user.password, 12);
-    await client.query(
-      `INSERT INTO users (
-         email, password_hash, role, first_name, last_name, email_verified_at
-       ) VALUES ($1, $2, $3, $4, $5, now())
-       ON CONFLICT DO NOTHING`,
-      [email, hash, user.role, user.role === 'admin' ? 'Local' : 'Demo', user.role === 'admin' ? 'Admin' : 'Passenger'],
-    );
-    console.log(`[seed] ensured local ${user.role} account ${email}`);
+  const email = process.env.SEED_ADMIN_EMAIL?.trim().toLowerCase();
+  const password = process.env.SEED_ADMIN_PASSWORD;
+  if (!email || !password || password.length < 12) {
+    throw new Error('A local administrator email and password of at least 12 characters are required');
   }
+  const hash = await bcrypt.hash(password, 12);
+  await client.query(
+    `INSERT INTO users (
+       email, password_hash, role, first_name, last_name, email_verified_at
+     ) VALUES ($1, $2, 'admin', 'System', 'Administrator', now())
+     ON CONFLICT ((lower(email))) DO UPDATE SET
+       password_hash = EXCLUDED.password_hash,
+       role = 'admin',
+       first_name = EXCLUDED.first_name,
+       last_name = EXCLUDED.last_name,
+       disabled_at = NULL,
+       email_verified_at = now(),
+       auth_version = users.auth_version + 1`,
+    [email, hash],
+  );
+  console.log(`[seed] ensured local administrator account ${email}`);
 }
 
-function buildReferenceTripDates(daysAhead = REFERENCE_DAYS_AHEAD): string[] {
-  const dateFromNow = (days: number) => {
-    const value = new Date();
-    value.setUTCDate(value.getUTCDate() + days);
-    return value.toISOString().slice(0, 10);
-  };
-
-  return Array.from({ length: daysAhead }, (_, index) => dateFromNow(index + 1));
-}
+export const REFERENCE_RESET_STATEMENTS = [
+  'DELETE FROM notification_outbox',
+  'DELETE FROM bookings',
+  'DELETE FROM reservations',
+  'DELETE FROM refresh_sessions',
+  'DELETE FROM email_verification_challenges',
+  'DELETE FROM audit_logs',
+  "DELETE FROM users WHERE role = 'passenger'",
+  'DELETE FROM trip_stop_times',
+  'DELETE FROM trips',
+  'DELETE FROM seats',
+  'DELETE FROM coaches',
+  'DELETE FROM segment_fares',
+  'DELETE FROM stations',
+  'DELETE FROM routes',
+] as const;
 
 async function resetReferenceData(client: PoolClient) {
   if (process.env.NODE_ENV === 'production') {
-    throw new Error('Refusing to reset reference data in production');
+    throw new Error('Reference-data reset is disabled in production');
   }
   if (process.env.CONFIRM_REFERENCE_RESET !== 'RESET_REFERENCE_DATA') {
     throw new Error(
@@ -480,35 +655,35 @@ async function resetReferenceData(client: PoolClient) {
     );
   }
 
-  await client.query('DELETE FROM notification_outbox');
-  await client.query('DELETE FROM bookings');
-  await client.query('DELETE FROM reservations');
-  await client.query('DELETE FROM email_verification_challenges');
-  await client.query('DELETE FROM refresh_sessions');
-  await client.query("DELETE FROM users WHERE role <> 'admin'");
-  await client.query('DELETE FROM trip_stop_times');
-  await client.query('DELETE FROM trips');
-  await client.query('DELETE FROM segment_fares');
-  await client.query('DELETE FROM seats');
-  await client.query('DELETE FROM coaches');
-  await client.query('DELETE FROM stations');
-  await client.query('DELETE FROM routes');
+  // Order follows foreign-key dependencies. Administrator users are retained;
+  // all passenger, reservation, notification, audit and timetable state is removed.
+  for (const statement of REFERENCE_RESET_STATEMENTS) {
+    await client.query(statement);
+  }
+  console.log('[seed] removed previous passenger and reference timetable data');
 }
 
 export async function seedDatabase(options: { reset?: boolean } = {}) {
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is not set');
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
   const client = await pool.connect();
-  const tripDates = buildReferenceTripDates();
+  const dateFromNow = (days: number) => {
+    const value = new Date();
+    value.setUTCDate(value.getUTCDate() + days);
+    return value.toISOString().slice(0, 10);
+  };
+  const tripDates = Array.from({ length: REFERENCE_DAYS_AHEAD }, (_, index) =>
+    dateFromNow(index + 1),
+  );
 
   try {
     await client.query('BEGIN');
     if (options.reset) await resetReferenceData(client);
     for (const routeSeed of ROUTES) await seedRoute(client, routeSeed, tripDates);
-    await seedLocalUsers(client);
+    await seedAdminAccount(client);
     await client.query('COMMIT');
     console.log(
-      `[seed] complete: ${ROUTES.length} nationwide reference corridors. No live schedule or fare claims are made.`,
+      `[seed] complete: ${ROUTES.length} nationwide corridors and ${Object.values(SERVICES_BY_ROUTE).flat().length} published service definitions. Intermediate stop times and fares remain reference data.`,
     );
   } catch (error) {
     await client.query('ROLLBACK');

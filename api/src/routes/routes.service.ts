@@ -11,6 +11,13 @@ export class RoutesService {
     return this.db.select().from(routes).orderBy(asc(routes.name));
   }
 
+  async listNetworkStations() {
+    return this.db
+      .selectDistinct({ name: stations.name })
+      .from(stations)
+      .orderBy(asc(stations.name));
+  }
+
   async createRoute(input: {
     name: string;
     code: string;
@@ -64,7 +71,14 @@ export class RoutesService {
     return this.db.select().from(coaches).where(eq(coaches.routeId, routeId));
   }
 
-  async addCoach(routeId: number, input: { coachNumber: string; type: 'reserved' | 'unreserved' }) {
+  async addCoach(
+    routeId: number,
+    input: {
+      coachNumber: string;
+      type: 'reserved' | 'unreserved';
+      travelClass?: 'first' | 'second' | 'third';
+    },
+  ) {
     await this.getRouteOrThrow(routeId);
     const [coach] = await this.db
       .insert(coaches)

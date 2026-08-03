@@ -1,5 +1,6 @@
 import {
   pgTable,
+  bigserial,
   serial,
   text,
   integer,
@@ -19,8 +20,8 @@ import {
  * column: Postgres range types (`int4range`) and GiST exclusion constraints
  * aren't first-class citizens in Drizzle's schema builder. That table is
  * defined directly in SQL (see db/migrations/0000_init.sql) and queried via
- * raw parameterized `sql` templates in BookingsService — see DESIGN_DOC.md
- * §6 and §15 for the reasoning behind this trade-off.
+ * raw parameterized `sql` templates in BookingsService — see the README's
+ * "Concurrency model" section for the reasoning behind this trade-off.
  */
 
 export const routes = pgTable('routes', {
@@ -56,6 +57,9 @@ export const coaches = pgTable(
       .references(() => routes.id),
     coachNumber: text('coach_number').notNull(),
     type: text('type', { enum: ['reserved', 'unreserved'] }).notNull(),
+    travelClass: text('travel_class', { enum: ['first', 'second', 'third'] })
+      .notNull()
+      .default('second'),
   },
   (table) => ({
     routeCoachUnique: unique().on(table.routeId, table.coachNumber),
@@ -89,9 +93,28 @@ export const trips = pgTable(
     })
       .notNull()
       .default('scheduled'),
+    trainName: text('train_name').notNull().default('Scheduled Service'),
+    serviceCode: text('service_code'),
+  },
+);
+
+export const tripStopTimes = pgTable(
+  'trip_stop_times',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    tripId: uuid('trip_id')
+      .notNull()
+      .references(() => trips.id, { onDelete: 'cascade' }),
+    stationId: integer('station_id')
+      .notNull()
+      .references(() => stations.id),
+    stopOrder: integer('stop_order').notNull(),
+    scheduledArrival: timestamp('scheduled_arrival', { withTimezone: true }).notNull(),
+    scheduledDeparture: timestamp('scheduled_departure', { withTimezone: true }).notNull(),
   },
   (table) => ({
-    routeDateUnique: unique().on(table.routeId, table.departureDate),
+    tripStationUnique: unique().on(table.tripId, table.stationId),
+    tripOrderUnique: unique().on(table.tripId, table.stopOrder),
   }),
 );
 
@@ -106,6 +129,11 @@ export const users = pgTable('users', {
     .notNull()
     .defaultNow(),
   disabledAt: timestamp('disabled_at', { withTimezone: true }),
+  firstName: text('first_name'),
+  lastName: text('last_name'),
+  phone: text('phone'),
+  emailVerifiedAt: timestamp('email_verified_at', { withTimezone: true }).notNull().defaultNow(),
+  authVersion: integer('auth_version').notNull().default(0),
 });
 
 export const segmentFares = pgTable(
@@ -128,5 +156,6 @@ export type Station = typeof stations.$inferSelect;
 export type Coach = typeof coaches.$inferSelect;
 export type Seat = typeof seats.$inferSelect;
 export type Trip = typeof trips.$inferSelect;
+export type TripStopTime = typeof tripStopTimes.$inferSelect;
 export type User = typeof users.$inferSelect;
 export type SegmentFare = typeof segmentFares.$inferSelect;

@@ -13,6 +13,8 @@ export interface SessionUser {
   id: string;
   email: string;
   role: 'passenger' | 'admin';
+  firstName: string | null;
+  lastName: string | null;
 }
 
 interface SessionResponse {

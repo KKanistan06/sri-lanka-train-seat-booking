@@ -20,6 +20,7 @@ import { AuthenticatedUser } from './jwt.strategy';
 import { AuthService, SessionResult } from './auth.service';
 import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
+import { ResendVerificationDto, VerifyEmailDto } from './dto/verify-email.dto';
 
 const REFRESH_COOKIE = 'refresh_token';
 
@@ -32,13 +33,30 @@ export class AuthController {
   ) {}
 
   @Post('register')
+  @HttpCode(HttpStatus.ACCEPTED)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  register(@Body() dto: RegisterDto) {
+    return this.authService.requestRegistration(dto);
+  }
+
+  @Post('verify-email')
   @HttpCode(HttpStatus.CREATED)
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
-  async register(
-    @Body() dto: RegisterDto,
+  async verifyEmail(
+    @Body() dto: VerifyEmailDto,
     @Res({ passthrough: true }) response: Response,
   ) {
-    return this.completeSession(response, await this.authService.register(dto.email, dto.password));
+    return this.completeSession(
+      response,
+      await this.authService.verifyEmail(dto.email, dto.otp),
+    );
+  }
+
+  @Post('resend-verification')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  resendVerification(@Body() dto: ResendVerificationDto) {
+    return this.authService.resendVerification(dto.email);
   }
 
   @Post('login')

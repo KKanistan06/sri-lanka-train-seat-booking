@@ -4,15 +4,17 @@ import {
   ForbiddenException,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { Pool, PoolClient } from 'pg';
-import { PG_POOL } from '../db/db.module';
-import { FareService } from '../fare/fare.service';
 import { AuthenticatedUser } from '../auth/jwt.strategy';
+import { PG_POOL } from '../db/db.module';
+import { BookingEmailJourney } from '../email/email.service';
+import { NotificationOutboxService } from '../email/notification-outbox.service';
+import { FareService, TravelClass } from '../fare/fare.service';
+import { CreateReservationDto, ReservationJourneyDto } from './dto/create-reservation.dto';
 
-// Postgres error codes we specifically branch on.
-// https://www.postgresql.org/docs/current/errcodes-appendix.html
 const PG_EXCLUSION_VIOLATION = '23P01';
 const PG_UNIQUE_VIOLATION = '23505';
 const PG_FOREIGN_KEY_VIOLATION = '23503';
@@ -33,145 +35,234 @@ export interface BookingRecord {
   destinationIdx: number;
 }
 
+interface TripContext {
+  id: string;
+  routeId: number;
+  trainName: string;
+  departureDate: string;
+  from: string;
+  to: string;
+  departs: Date | string;
+  arrives: Date | string;
+}
+
 @Injectable()
 export class BookingsService {
+  private readonly logger = new Logger(BookingsService.name);
+
   constructor(
     @Inject(PG_POOL) private readonly pool: Pool,
     private readonly fareService: FareService,
+    private readonly outbox: NotificationOutboxService,
   ) {}
 
-  /**
-   * The core write path. See DESIGN_DOC.md section 6 for the full reasoning.
-   *
-   * Correctness does NOT depend on application-level locking here: the
-   * `bookings_no_overlapping_confirmed_legs` GiST exclusion constraint is
-   * the actual arbiter. This method's job is just to (a) validate the
-   * request makes sense, (b) attempt the insert inside a transaction, and
-   * (c) translate the two Postgres error codes that matter -- exclusion
-   * violation and idempotency-key collision -- into the right HTTP
-   * response. READ COMMITTED (Postgres's default) is sufficient; we do not
-   * need SERIALIZABLE, because the constraint's guarantee is enforced by
-   * the index itself at commit time, independent of isolation level.
-   */
+  /** Compatibility endpoint for a one-seat, one-way reservation. */
   async bookSeat(
     tripId: string,
     passenger: AuthenticatedUser,
     input: { seatId: number; origin: number; destination: number; idempotencyKey: string },
   ): Promise<BookingRecord> {
-    if (input.destination <= input.origin) {
-      throw new BadRequestException('destination must come after origin along the route');
+    const reservation = await this.createReservation(passenger, {
+      passengerCount: 1,
+      idempotencyKey: input.idempotencyKey,
+      journeys: [
+        {
+          tripId,
+          origin: input.origin,
+          destination: input.destination,
+          seatIds: [input.seatId],
+        },
+      ],
+    });
+    return this.getBookingByIdOrThrow(reservation.journeys[0].seats[0].bookingId);
+  }
+
+  async createReservation(passenger: AuthenticatedUser, input: CreateReservationDto): Promise<any> {
+    this.validateReservationShape(input);
+    const existing = await this.findReservationByIdempotency(passenger.id, input.idempotencyKey);
+    if (existing) {
+      await this.tryImmediateEmailDispatch(existing);
+      return this.getReservationByIdOrThrow(existing);
     }
 
     const client = await this.pool.connect();
+    let committed = false;
     try {
       await client.query('BEGIN');
-
-      const trip = await this.getTripForUpdateContext(client, tripId);
-
-      const stationCheck = await client.query<{ station_count: number }>(
-        `SELECT COUNT(*)::int AS station_count
-         FROM stations
-         WHERE route_id = $1 AND sequence_index = ANY($2::int[])`,
-        [trip.route_id, [input.origin, input.destination]],
+      const insertedReservation = await client.query<{ id: string }>(
+        `INSERT INTO reservations (passenger_id, idempotency_key, passenger_count)
+         VALUES ($1, $2, $3) RETURNING id`,
+        [passenger.id, input.idempotencyKey, input.passengerCount],
       );
-      if (stationCheck.rows[0].station_count !== 2) {
-        throw new BadRequestException(
-          'origin/destination do not correspond to stations on this route',
+      const reservationId = insertedReservation.rows[0].id;
+      const emailJourneys: BookingEmailJourney[] = [];
+      const contexts: TripContext[] = [];
+      let totalFare = 0;
+
+      for (let journeyIndex = 0; journeyIndex < input.journeys.length; journeyIndex++) {
+        const journey = input.journeys[journeyIndex];
+        const context = await this.getTripContext(client, journey);
+        contexts.push(context);
+        const selectedSeats = await this.getSelectedSeats(
+          client,
+          context.routeId,
+          journey.seatIds,
         );
-      }
-
-      const seatCheck = await client.query<{ id: number; type: string; route_id: number }>(
-        `SELECT s.id, c.type, c.route_id
-         FROM seats s JOIN coaches c ON c.id = s.coach_id
-         WHERE s.id = $1`,
-        [input.seatId],
-      );
-      const seat = seatCheck.rows[0];
-      if (!seat) {
-        throw new NotFoundException(`Seat ${input.seatId} not found`);
-      }
-      if (seat.route_id !== trip.route_id) {
-        throw new BadRequestException('Seat does not belong to this trip\u2019s route');
-      }
-      if (seat.type !== 'reserved') {
-        throw new BadRequestException(
-          'Only seats in reserved coaches can be booked through this system',
-        );
-      }
-
-      const fare = await this.fareService.calculateFare(
-        trip.route_id,
-        input.origin,
-        input.destination,
-        client,
-      );
-
-      const insertResult = await client.query<{ id: string }>(
-        `INSERT INTO bookings (trip_id, seat_id, passenger_id, leg, fare, idempotency_key)
-         VALUES ($1, $2, $3, int4range($4, $5), $6, $7)
-         RETURNING id`,
-        [tripId, input.seatId, passenger.id, input.origin, input.destination, fare, input.idempotencyKey],
-      );
-
-      await client.query('COMMIT');
-
-      return this.getBookingByIdOrThrow(insertResult.rows[0].id);
-    } catch (err: any) {
-      await client.query('ROLLBACK');
-
-      if (err?.code === PG_EXCLUSION_VIOLATION || err?.code === PG_UNIQUE_VIOLATION) {
-        // A retried request can violate both the idempotency unique index and
-        // the seat/leg exclusion constraint. PostgreSQL does not promise which
-        // one is reported first, so check the key for either error code before
-        // deciding this was a different passenger's seat conflict.
-        const existing = await this.pool.query<{ id: string }>(
-          `SELECT id FROM bookings WHERE idempotency_key = $1 AND passenger_id = $2`,
-          [input.idempotencyKey, passenger.id],
-        );
-        if (existing.rows[0]) {
-          return this.getBookingByIdOrThrow(existing.rows[0].id);
+        const classes = new Set(selectedSeats.map((seat) => seat.travel_class));
+        if (classes.size !== 1) {
+          throw new BadRequestException('All seats in one journey must use the same class');
         }
+        const travelClass = selectedSeats[0].travel_class;
+        if (journey.travelClass && journey.travelClass !== travelClass) {
+          throw new BadRequestException('Selected seats do not match the requested class');
+        }
+        const farePerSeat = await this.fareService.calculateFare(
+          context.routeId,
+          journey.origin,
+          journey.destination,
+          client,
+          travelClass,
+        );
+        const lowerIndex = Math.min(journey.origin, journey.destination);
+        const upperIndex = Math.max(journey.origin, journey.destination);
 
-        if (err?.code === PG_EXCLUSION_VIOLATION) {
-          throw new ConflictException(
-            'This seat is no longer available for the requested leg. Please refresh availability and try another seat or segment.',
+        for (let seatIndex = 0; seatIndex < selectedSeats.length; seatIndex++) {
+          const seat = selectedSeats[seatIndex];
+          await client.query(
+            `INSERT INTO bookings (
+               trip_id, seat_id, passenger_id, reservation_id, leg, fare,
+               idempotency_key, origin_sequence_index, destination_sequence_index
+             ) VALUES (
+               $1, $2, $3, $4, int4range($5, $6), $7, $8, $9, $10
+             )`,
+            [
+              journey.tripId,
+              seat.id,
+              passenger.id,
+              reservationId,
+              lowerIndex,
+              upperIndex,
+              farePerSeat,
+              `${input.idempotencyKey}:${journeyIndex}:${seatIndex}`,
+              journey.origin,
+              journey.destination,
+            ],
           );
         }
-        throw new ConflictException('Duplicate booking request');
+        totalFare += farePerSeat * selectedSeats.length;
+        emailJourneys.push({
+          trainName: context.trainName,
+          date: context.departureDate,
+          from: context.from,
+          to: context.to,
+          travelClass,
+          seats: selectedSeats.map((seat) => `${seat.coach_number}-${seat.seat_number}`),
+        });
       }
 
-      if (err?.code === PG_FOREIGN_KEY_VIOLATION || err?.code === PG_CHECK_VIOLATION) {
-        throw new BadRequestException('Invalid booking request');
+      this.validateReturnPair(contexts);
+      const roundedTotal = Math.round(totalFare * 100) / 100;
+      await client.query('UPDATE reservations SET total_fare = $2 WHERE id = $1', [
+        reservationId,
+        roundedTotal,
+      ]);
+      await this.outbox.queueBookingConfirmation(client, passenger.email, {
+        reservationId,
+        passengerCount: input.passengerCount,
+        totalFare: roundedTotal.toFixed(2),
+        journeys: emailJourneys,
+      });
+      await client.query('COMMIT');
+      committed = true;
+      await this.tryImmediateEmailDispatch(reservationId);
+      return this.getReservationByIdOrThrow(reservationId);
+    } catch (error: any) {
+      if (!committed) await client.query('ROLLBACK');
+      if (error?.code === PG_EXCLUSION_VIOLATION || error?.code === PG_UNIQUE_VIOLATION) {
+        const existingId = await this.findReservationByIdempotency(
+          passenger.id,
+          input.idempotencyKey,
+        );
+        if (existingId) {
+          await this.tryImmediateEmailDispatch(existingId);
+          return this.getReservationByIdOrThrow(existingId);
+        }
+        if (error?.code === PG_EXCLUSION_VIOLATION) {
+          throw new ConflictException(
+            'One or more selected seats are no longer available. No seats were booked; refresh availability and select again.',
+          );
+        }
+        throw new ConflictException('Duplicate reservation request');
       }
-
-      throw err;
+      if (error?.code === PG_FOREIGN_KEY_VIOLATION || error?.code === PG_CHECK_VIOLATION) {
+        throw new BadRequestException('Invalid reservation request');
+      }
+      throw error;
     } finally {
       client.release();
     }
   }
 
-  async cancelBooking(bookingId: string, requester: AuthenticatedUser): Promise<BookingRecord> {
+  async listReservations(passengerId: string) {
+    const result = await this.pool.query<{ id: string }>(
+      'SELECT id FROM reservations WHERE passenger_id = $1 ORDER BY created_at DESC',
+      [passengerId],
+    );
+    return Promise.all(result.rows.map((row) => this.getReservationByIdOrThrow(row.id)));
+  }
+
+  async cancelReservation(reservationId: string, requester: AuthenticatedUser) {
     const owner = await this.pool.query<{ passenger_id: string }>(
-      `SELECT passenger_id FROM bookings WHERE id = $1`,
+      'SELECT passenger_id FROM reservations WHERE id = $1',
+      [reservationId],
+    );
+    if (!owner.rows[0]) throw new NotFoundException(`Reservation ${reservationId} not found`);
+    if (owner.rows[0].passenger_id !== requester.id) {
+      throw new ForbiddenException('You can only cancel your own reservations');
+    }
+
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `UPDATE reservations SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, now())
+         WHERE id = $1 AND status = 'confirmed'`,
+        [reservationId],
+      );
+      await client.query(
+        `UPDATE bookings SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, now())
+         WHERE reservation_id = $1 AND status = 'confirmed'`,
+        [reservationId],
+      );
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+    return this.getReservationByIdOrThrow(reservationId);
+  }
+
+  async cancelBooking(bookingId: string, requester: AuthenticatedUser): Promise<BookingRecord> {
+    const owner = await this.pool.query<{ passenger_id: string; reservation_id: string | null }>(
+      'SELECT passenger_id, reservation_id FROM bookings WHERE id = $1',
       [bookingId],
     );
     const booking = owner.rows[0];
-    if (!booking) {
-      throw new NotFoundException(`Booking ${bookingId} not found`);
-    }
+    if (!booking) throw new NotFoundException(`Booking ${bookingId} not found`);
     if (booking.passenger_id !== requester.id) {
       throw new ForbiddenException('You can only cancel your own bookings');
     }
-
-    // Idempotent: cancelling an already-cancelled booking is a no-op, not an error.
-    // This also immediately frees the segment for other passengers since the
-    // exclusion constraint only applies WHERE status = 'confirmed'.
+    if (booking.reservation_id) {
+      await this.cancelReservation(booking.reservation_id, requester);
+      return this.getBookingByIdOrThrow(bookingId);
+    }
     await this.pool.query(
       `UPDATE bookings SET status = 'cancelled', cancelled_at = now()
        WHERE id = $1 AND status = 'confirmed'`,
       [bookingId],
     );
-
     return this.getBookingByIdOrThrow(bookingId);
   }
 
@@ -180,45 +271,215 @@ export class BookingsService {
       `${this.selectBookingSql()} WHERE b.passenger_id = $1 ORDER BY b.created_at DESC`,
       [passengerId],
     );
-    return rows.map((r: any) => this.mapRow(r));
+    return rows.map((row: any) => this.mapRow(row));
+  }
+
+  private validateReservationShape(input: CreateReservationDto): void {
+    for (const journey of input.journeys) {
+      if (journey.seatIds.length !== input.passengerCount) {
+        throw new BadRequestException(
+          'Each journey must contain exactly one seat for every passenger',
+        );
+      }
+      if (journey.origin === journey.destination) {
+        throw new BadRequestException('Origin and destination must be different stations');
+      }
+    }
+  }
+
+  private validateReturnPair(contexts: TripContext[]): void {
+    if (contexts.length !== 2) return;
+    const [outbound, returning] = contexts;
+    if (
+      outbound.from.toLowerCase() !== returning.to.toLowerCase() ||
+      outbound.to.toLowerCase() !== returning.from.toLowerCase()
+    ) {
+      throw new BadRequestException('Return journey must reverse the outbound origin and destination');
+    }
+    if (new Date(returning.departs).getTime() <= new Date(outbound.arrives).getTime()) {
+      throw new BadRequestException('Return journey must depart after the outbound journey arrives');
+    }
+  }
+
+  private async getTripContext(
+    client: PoolClient,
+    journey: ReservationJourneyDto,
+  ): Promise<TripContext> {
+    const result = await client.query<{
+      id: string;
+      route_id: number;
+      train_name: string;
+      departure_date: string;
+      status: string;
+      from_name: string;
+      to_name: string;
+      origin_order: number;
+      destination_order: number;
+      departs: Date | string;
+      arrives: Date | string;
+    }>(
+      `SELECT
+         t.id, t.route_id, t.train_name, t.departure_date, t.status,
+         origin_station.name AS from_name,
+         destination_station.name AS to_name,
+         origin_stop.stop_order AS origin_order,
+         destination_stop.stop_order AS destination_order,
+         origin_stop.scheduled_departure AS departs,
+         destination_stop.scheduled_arrival AS arrives
+       FROM trips t
+       JOIN stations origin_station
+         ON origin_station.route_id = t.route_id AND origin_station.sequence_index = $2
+       JOIN stations destination_station
+         ON destination_station.route_id = t.route_id AND destination_station.sequence_index = $3
+       JOIN trip_stop_times origin_stop
+         ON origin_stop.trip_id = t.id AND origin_stop.station_id = origin_station.id
+       JOIN trip_stop_times destination_stop
+         ON destination_stop.trip_id = t.id AND destination_stop.station_id = destination_station.id
+       WHERE t.id = $1`,
+      [journey.tripId, journey.origin, journey.destination],
+    );
+    const row = result.rows[0];
+    if (!row) throw new BadRequestException('Trip does not serve the selected stations');
+    if (row.status !== 'scheduled') {
+      throw new BadRequestException(`Trip is ${row.status}, not open for booking`);
+    }
+    if (row.origin_order >= row.destination_order) {
+      throw new BadRequestException('Selected stations are not in this train’s travel direction');
+    }
+    if (new Date(row.departs).getTime() <= Date.now()) {
+      throw new BadRequestException('This departure is no longer open for booking');
+    }
+    return {
+      id: row.id,
+      routeId: row.route_id,
+      trainName: row.train_name,
+      departureDate: row.departure_date,
+      from: row.from_name,
+      to: row.to_name,
+      departs: row.departs,
+      arrives: row.arrives,
+    };
+  }
+
+  private async getSelectedSeats(client: PoolClient, routeId: number, seatIds: number[]) {
+    const result = await client.query<{
+      id: number;
+      coach_number: string;
+      seat_number: string;
+      travel_class: TravelClass;
+    }>(
+      `SELECT s.id, c.coach_number, s.seat_number, c.travel_class
+       FROM seats s
+       JOIN coaches c ON c.id = s.coach_id
+       WHERE s.id = ANY($1::int[]) AND c.route_id = $2 AND c.type = 'reserved'
+       ORDER BY s.id`,
+      [seatIds, routeId],
+    );
+    if (result.rows.length !== seatIds.length) {
+      throw new BadRequestException('One or more selected seats are invalid for this route');
+    }
+    return result.rows;
+  }
+
+  private async findReservationByIdempotency(
+    passengerId: string,
+    idempotencyKey: string,
+  ): Promise<string | undefined> {
+    const result = await this.pool.query<{ id: string }>(
+      'SELECT id FROM reservations WHERE passenger_id = $1 AND idempotency_key = $2',
+      [passengerId, idempotencyKey],
+    );
+    return result.rows[0]?.id;
+  }
+
+  private async getReservationByIdOrThrow(reservationId: string): Promise<any> {
+    const result = await this.pool.query(
+      `SELECT
+         r.id AS reservation_id, r.status AS reservation_status,
+         r.passenger_count, r.total_fare, r.created_at, r.cancelled_at,
+         b.id AS booking_id, b.trip_id, b.fare,
+         t.train_name, t.departure_date,
+         c.travel_class, c.coach_number, s.seat_number,
+         origin_station.name AS origin_name,
+         destination_station.name AS destination_name,
+         origin_stop.scheduled_departure AS departs,
+         destination_stop.scheduled_arrival AS arrives
+       FROM reservations r
+       JOIN bookings b ON b.reservation_id = r.id
+       JOIN trips t ON t.id = b.trip_id
+       JOIN seats s ON s.id = b.seat_id
+       JOIN coaches c ON c.id = s.coach_id
+       JOIN stations origin_station
+         ON origin_station.route_id = t.route_id
+        AND origin_station.sequence_index = b.origin_sequence_index
+       JOIN stations destination_station
+         ON destination_station.route_id = t.route_id
+        AND destination_station.sequence_index = b.destination_sequence_index
+       JOIN trip_stop_times origin_stop
+         ON origin_stop.trip_id = t.id AND origin_stop.station_id = origin_station.id
+       JOIN trip_stop_times destination_stop
+         ON destination_stop.trip_id = t.id AND destination_stop.station_id = destination_station.id
+       WHERE r.id = $1
+       ORDER BY origin_stop.scheduled_departure, c.coach_number, s.id`,
+      [reservationId],
+    );
+    if (!result.rows[0]) throw new NotFoundException(`Reservation ${reservationId} not found`);
+    const first = result.rows[0];
+    const emailDelivery = await this.outbox.getBookingConfirmationStatus(reservationId);
+    const journeyMap = new Map<string, any>();
+    for (const row of result.rows) {
+      let journey = journeyMap.get(row.trip_id);
+      if (!journey) {
+        journey = {
+          tripId: row.trip_id,
+          trainName: row.train_name,
+          departureDate: row.departure_date,
+          departs: row.departs,
+          arrives: row.arrives,
+          from: row.origin_name,
+          to: row.destination_name,
+          travelClass: row.travel_class,
+          farePerSeat: row.fare,
+          seats: [],
+        };
+        journeyMap.set(row.trip_id, journey);
+      }
+      journey.seats.push({
+        bookingId: row.booking_id,
+        coachNumber: row.coach_number,
+        seatNumber: row.seat_number,
+      });
+    }
+    return {
+      id: first.reservation_id,
+      status: first.reservation_status,
+      passengerCount: Number(first.passenger_count),
+      totalFare: first.total_fare,
+      createdAt: first.created_at,
+      cancelledAt: first.cancelled_at,
+      emailDelivery,
+      journeys: Array.from(journeyMap.values()),
+    };
+  }
+
+  private async tryImmediateEmailDispatch(reservationId: string): Promise<void> {
+    try {
+      await this.outbox.dispatchBookingConfirmationNow(reservationId);
+    } catch {
+      // The reservation is already committed. Preserve booking success and let
+      // the durable worker retry instead of converting an email outage into a
+      // misleading booking failure.
+      this.logger.error(
+        `Immediate confirmation-email dispatch failed for reservation ${reservationId}`,
+      );
+      this.outbox.kick();
+    }
   }
 
   private async getBookingByIdOrThrow(bookingId: string): Promise<BookingRecord> {
-    const { rows } = await this.pool.query(
-      `${this.selectBookingSql()} WHERE b.id = $1`,
-      [bookingId],
-    );
-    if (!rows[0]) {
-      throw new NotFoundException(`Booking ${bookingId} not found`);
-    }
+    const { rows } = await this.pool.query(`${this.selectBookingSql()} WHERE b.id = $1`, [bookingId]);
+    if (!rows[0]) throw new NotFoundException(`Booking ${bookingId} not found`);
     return this.mapRow(rows[0]);
-  }
-
-  private async getTripForUpdateContext(
-    client: PoolClient,
-    tripId: string,
-  ): Promise<{ id: string; route_id: number; status: string; departed: boolean }> {
-    const { rows } = await client.query<{
-      id: string;
-      route_id: number;
-      status: string;
-      departed: boolean;
-    }>(
-      `SELECT id, route_id, status, departure_date < CURRENT_DATE AS departed
-       FROM trips WHERE id = $1`,
-      [tripId],
-    );
-    const trip = rows[0];
-    if (!trip) {
-      throw new NotFoundException(`Trip ${tripId} not found`);
-    }
-    if (trip.status !== 'scheduled') {
-      throw new BadRequestException(`Trip is ${trip.status}, not open for booking`);
-    }
-    if (trip.departed) {
-      throw new BadRequestException('Trip has already departed and is not open for booking');
-    }
-    return trip;
   }
 
   private selectBookingSql(): string {
@@ -228,30 +489,33 @@ export class BookingsService {
         t.departure_date,
         s.seat_number, c.coach_number,
         os.name AS origin_name, ds.name AS destination_name,
-        lower(b.leg) AS origin_idx, upper(b.leg) AS destination_idx
+        COALESCE(b.origin_sequence_index, lower(b.leg)) AS origin_idx,
+        COALESCE(b.destination_sequence_index, upper(b.leg)) AS destination_idx
       FROM bookings b
       JOIN trips t ON t.id = b.trip_id
       JOIN seats s ON s.id = b.seat_id
       JOIN coaches c ON c.id = s.coach_id
-      JOIN stations os ON os.route_id = t.route_id AND os.sequence_index = lower(b.leg)
-      JOIN stations ds ON ds.route_id = t.route_id AND ds.sequence_index = upper(b.leg)
+      JOIN stations os ON os.route_id = t.route_id
+        AND os.sequence_index = COALESCE(b.origin_sequence_index, lower(b.leg))
+      JOIN stations ds ON ds.route_id = t.route_id
+        AND ds.sequence_index = COALESCE(b.destination_sequence_index, upper(b.leg))
     `;
   }
 
-  private mapRow(r: any): BookingRecord {
+  private mapRow(row: any): BookingRecord {
     return {
-      id: r.id,
-      fare: r.fare,
-      status: r.status,
-      createdAt: r.created_at,
-      cancelledAt: r.cancelled_at,
-      departureDate: r.departure_date,
-      seatNumber: r.seat_number,
-      coachNumber: r.coach_number,
-      originName: r.origin_name,
-      destinationName: r.destination_name,
-      originIdx: r.origin_idx,
-      destinationIdx: r.destination_idx,
+      id: row.id,
+      fare: row.fare,
+      status: row.status,
+      createdAt: row.created_at,
+      cancelledAt: row.cancelled_at,
+      departureDate: row.departure_date,
+      seatNumber: row.seat_number,
+      coachNumber: row.coach_number,
+      originName: row.origin_name,
+      destinationName: row.destination_name,
+      originIdx: row.origin_idx,
+      destinationIdx: row.destination_idx,
     };
   }
 }

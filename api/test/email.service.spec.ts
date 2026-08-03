@@ -1,0 +1,107 @@
+import { ServiceUnavailableException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { EmailService } from '../src/email/email.service';
+
+function createService(mode: 'capture' | 'smtp' = 'smtp') {
+  return new EmailService(
+    new ConfigService({
+      EMAIL_DELIVERY_ENABLED: 'true',
+      EMAIL_DELIVERY_MODE: mode,
+      SMTP_VERIFY_ON_STARTUP: 'false',
+      SMTP_HOST: 'smtp.example.test',
+      SMTP_PORT: '587',
+      SMTP_REQUIRE_TLS: 'true',
+      SMTP_FROM: 'Sri Lanka Rail Booking <sender@example.test>',
+    }),
+  );
+}
+
+function replaceTransporter(service: EmailService, sendMail: jest.Mock) {
+  (service as unknown as { transporter: unknown }).transporter = {
+    sendMail,
+    close: jest.fn(),
+    verify: jest.fn(),
+  };
+}
+
+describe('EmailService SMTP acceptance', () => {
+  it('returns accepted only when the SMTP server accepts the intended recipient', async () => {
+    const service = createService();
+    const sendMail = jest.fn().mockResolvedValue({
+      accepted: ['passenger@example.com'],
+      rejected: [],
+      messageId: '<provider-message-id@example.test>',
+    });
+    replaceTransporter(service, sendMail);
+
+    await expect(service.sendVerificationOtp('Passenger@Example.com', '123456')).resolves.toEqual({
+      status: 'accepted',
+      mode: 'smtp',
+      providerMessageId: '<provider-message-id@example.test>',
+    });
+    expect(sendMail.mock.calls[0][0].text).toContain('123456');
+  });
+
+  it('rejects a false-positive response that did not accept the recipient', async () => {
+    const service = createService();
+    replaceTransporter(
+      service,
+      jest.fn().mockResolvedValue({
+        accepted: [],
+        rejected: ['passenger@example.com'],
+      }),
+    );
+
+    await expect(
+      service.sendVerificationOtp('passenger@example.com', '123456'),
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
+  });
+
+  it('converts connection/authentication failures into a safe 503 error', async () => {
+    const service = createService();
+    replaceTransporter(service, jest.fn().mockRejectedValue(new Error('secret SMTP detail')));
+
+    await expect(service.sendVerificationOtp('passenger@example.com', '123456')).rejects.toMatchObject({
+      status: 503,
+      message: 'The email service could not accept the message. Please try again later.',
+    });
+  });
+
+  it('includes the required reservation details in the booking confirmation', async () => {
+    const service = createService('capture');
+    const sendMail = jest.fn().mockResolvedValue({
+      accepted: ['passenger@example.com'],
+      rejected: [],
+      messageId: '<booking@example.test>',
+    });
+    replaceTransporter(service, sendMail);
+
+    const acceptance = await service.sendBookingConfirmation('passenger@example.com', {
+      reservationId: '7f1ebde0-fc41-4dbe-956a-a3406f6ea17d',
+      passengerCount: 2,
+      totalFare: '2400.00',
+      journeys: [
+        {
+          trainName: 'Udarata Menike',
+          date: '2026-08-10',
+          from: 'Colombo Fort',
+          to: 'Badulla',
+          travelClass: 'second',
+          seats: ['R2-1', 'R2-2'],
+        },
+      ],
+    });
+
+    expect(acceptance.mode).toBe('capture');
+    const body = String(sendMail.mock.calls[0][0].text);
+    for (const expected of [
+      '2026-08-10',
+      'Passengers: 2',
+      'From: Colombo Fort',
+      'To: Badulla',
+      'Seats: R2-1, R2-2',
+    ]) {
+      expect(body).toContain(expected);
+    }
+  });
+});

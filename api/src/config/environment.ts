@@ -62,6 +62,7 @@ export function validateEnvironment(config: Record<string, unknown>) {
   const smtpVerifyOnStartup = booleanValue(config, 'SMTP_VERIFY_ON_STARTUP', true);
   const smtpSecure = booleanValue(config, 'SMTP_SECURE', false);
   const smtpRequireTls = booleanValue(config, 'SMTP_REQUIRE_TLS', nodeEnv === 'production');
+  const seedAdminAccount = booleanValue(config, 'SEED_ADMIN_ACCOUNT', false);
 
   if (emailDeliveryEnabled) {
     const smtpHost = required(config, 'SMTP_HOST');
@@ -92,8 +93,8 @@ export function validateEnvironment(config: Record<string, unknown>) {
     if (/replace_with|change_me|development/i.test(`${accessSecret} ${refreshSecret} ${otpPepper}`)) {
       throw new Error('Placeholder authentication secrets are not permitted in production');
     }
-    if (String(config.SEED_DEMO_USERS ?? 'false') === 'true') {
-      throw new Error('SEED_DEMO_USERS must be false in production');
+    if (seedAdminAccount) {
+      throw new Error('SEED_ADMIN_ACCOUNT must be false in production');
     }
     if (!emailDeliveryEnabled) {
       throw new Error('EMAIL_DELIVERY_ENABLED must be true in production');
@@ -127,5 +128,6 @@ export function validateEnvironment(config: Record<string, unknown>) {
     SMTP_VERIFY_ON_STARTUP: String(smtpVerifyOnStartup),
     SMTP_SECURE: String(smtpSecure),
     SMTP_REQUIRE_TLS: String(smtpRequireTls),
+    SEED_ADMIN_ACCOUNT: String(seedAdminAccount),
   };
 }

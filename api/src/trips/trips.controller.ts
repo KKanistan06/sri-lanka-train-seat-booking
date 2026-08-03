@@ -52,7 +52,10 @@ export class TripsController {
       metadata: {
         routeId: dto.routeId,
         departureDate: dto.departureDate,
-        trainName: dto.trainName ?? 'Scheduled Service',
+        trainName: dto.trainName,
+        departureTime: dto.departureTime,
+        arrivalTime: dto.arrivalTime,
+        direction: dto.direction,
       },
     });
     return trip;

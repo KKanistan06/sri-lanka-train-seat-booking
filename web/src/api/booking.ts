@@ -23,6 +23,10 @@ export interface Trip {
   status: 'scheduled' | 'departed' | 'cancelled';
   trainName: string;
   serviceCode: string | null;
+  serviceFrom: string;
+  serviceTo: string;
+  departureAt: string;
+  arrivalAt: string;
 }
 
 export interface SeatAvailability {
@@ -43,6 +47,11 @@ export interface JourneyOption {
   routeId: number;
   routeName: string;
   trainName: string;
+  serviceCode: string | null;
+  serviceFrom: string;
+  serviceTo: string;
+  serviceDepartureAt: string;
+  serviceArrivalAt: string;
   departureDate: string;
   departs: string;
   arrives: string;
@@ -122,11 +131,27 @@ export interface OccupancyRow {
 }
 
 export interface RevenueRow {
+  tripId: string;
   routeId: number;
   routeName: string;
-  departureDate: string;
+  trainName: string;
+  serviceCode: string | null;
+  serviceFrom: string;
+  serviceTo: string;
+  departureAt: string;
+  status: 'scheduled' | 'departed' | 'cancelled';
   revenue: string;
-  bookingsCount: number;
+  reservationsCount: number;
+  seatsSold: number;
+}
+
+export interface RevenuePage {
+  items: RevenueRow[];
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+  totalRevenue: string;
 }
 
 export interface AdminSummary {
@@ -135,14 +160,6 @@ export interface AdminSummary {
   scheduledTripCount: number;
   passengerCount: number;
   confirmedBookingCount: number;
-  routes: Array<{
-    routeId: number;
-    code: string | null;
-    routeName: string;
-    stationCount: number;
-    scheduledTripCount: number;
-    isReferenceData: boolean;
-  }>;
 }
 
 export interface AuditLog {
@@ -243,8 +260,22 @@ export const cancelBooking = (bookingId: string) =>
 export const getOccupancy = (tripId: string) =>
   apiRequest<OccupancyRow[]>(`/admin/trips/${tripId}/occupancy`);
 
-export const getRevenue = (routeId?: number) =>
-  apiRequest<RevenueRow[]>(`/admin/revenue${routeId ? `?routeId=${routeId}` : ''}`);
+export const getRevenue = (input: {
+  routeId?: number;
+  from?: string;
+  to?: string;
+  page: number;
+  pageSize: number;
+}) => {
+  const query = new URLSearchParams({
+    page: String(input.page),
+    pageSize: String(input.pageSize),
+  });
+  if (input.routeId) query.set('routeId', String(input.routeId));
+  if (input.from) query.set('from', input.from);
+  if (input.to) query.set('to', input.to);
+  return apiRequest<RevenuePage>(`/admin/revenue?${query}`);
+};
 
 export const getAdminSummary = () => apiRequest<AdminSummary>('/admin/summary');
 
@@ -256,5 +287,6 @@ export const createTrip = (input: {
   departureDate: string;
   trainName: string;
   departureTime: string;
+  arrivalTime: string;
   direction: 'forward' | 'reverse';
 }) => apiRequest<Trip>('/trips', { method: 'POST', body: input });

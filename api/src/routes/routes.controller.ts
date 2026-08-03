@@ -40,6 +40,11 @@ export class RoutesController {
     return this.routesService.listRoutes();
   }
 
+  @Get('stations')
+  listNetworkStations() {
+    return this.routesService.listNetworkStations();
+  }
+
   @Post("routes")
   @ApiBearerAuth()
   @Roles("admin")

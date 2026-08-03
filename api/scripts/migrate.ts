@@ -1,7 +1,7 @@
 /**
  * Minimal, dependency-light migration runner.
  *
- * Rationale (see DESIGN_DOC.md §3, §15): the `bookings` table relies on a
+ * Rationale (see README.md, "Concurrency model"): the `bookings` table relies on a
  * Postgres GiST exclusion constraint over a range type, which drizzle-kit's
  * schema-diffing migration generator does not model. Rather than fight the
  * generator for the one table where it matters most, migrations here are

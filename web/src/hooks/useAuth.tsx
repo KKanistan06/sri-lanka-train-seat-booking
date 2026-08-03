@@ -5,7 +5,8 @@ interface AuthContextValue {
   user: authApi.CurrentUser | null;
   loading: boolean;
   login: (email: string, password: string) => Promise<authApi.CurrentUser>;
-  register: (email: string, password: string) => Promise<authApi.CurrentUser>;
+  requestRegistration: (input: authApi.RegistrationInput) => Promise<authApi.RegistrationPending>;
+  verifyEmail: (email: string, otp: string) => Promise<authApi.CurrentUser>;
   logout: () => Promise<void>;
 }
 
@@ -36,8 +37,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return authenticated;
   };
 
-  const register = async (email: string, password: string) => {
-    const authenticated = await authApi.register(email, password);
+  const requestRegistration = (input: authApi.RegistrationInput) =>
+    authApi.requestRegistration(input);
+
+  const verifyEmail = async (email: string, otp: string) => {
+    const authenticated = await authApi.verifyEmail(email, otp);
     setUser(authenticated);
     return authenticated;
   };
@@ -48,7 +52,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, register, logout }}>
+    <AuthContext.Provider
+      value={{ user, loading, login, requestRegistration, verifyEmail, logout }}
+    >
       {children}
     </AuthContext.Provider>
   );

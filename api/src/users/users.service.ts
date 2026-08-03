@@ -20,6 +20,9 @@ export class UsersService {
   async create(params: {
     email: string;
     passwordHash: string;
+    firstName?: string;
+    lastName?: string;
+    phone?: string;
     role?: "passenger" | "admin";
   }): Promise<User> {
     const [user] = await this.db
@@ -27,6 +30,9 @@ export class UsersService {
       .values({
         email: params.email,
         passwordHash: params.passwordHash,
+        firstName: params.firstName,
+        lastName: params.lastName,
+        phone: params.phone,
         role: params.role ?? "passenger",
       })
       .returning();

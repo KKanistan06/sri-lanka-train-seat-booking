@@ -1,20 +1,55 @@
 import { randomUUID } from 'crypto';
-import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { INestApplication, ServiceUnavailableException, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import * as bcrypt from 'bcrypt';
 import cookieParser from 'cookie-parser';
 import { Pool } from 'pg';
 import request from 'supertest';
 import { AppModule } from '../src/app.module';
+import { EmailService } from '../src/email/email.service';
 
 describe('Authentication and role isolation', () => {
   let app: INestApplication;
   let pool: Pool;
   let adminToken: string;
   let passengerToken: string;
+  const verificationCodes = new Map<string, string>();
+  const emailService = {
+    sendVerificationOtp: async (email: string, otp: string) => {
+      verificationCodes.set(email, otp);
+      return { status: 'accepted' as const, mode: 'smtp' as const, providerMessageId: 'test-otp' };
+    },
+    sendBookingConfirmation: async () => ({
+      status: 'accepted' as const,
+      mode: 'smtp' as const,
+      providerMessageId: 'test-booking',
+    }),
+  };
+
+  async function registerPassenger(email: string) {
+    const normalizedEmail = email.toLowerCase();
+    await request(app.getHttpServer())
+      .post('/auth/register')
+      .send({
+        firstName: 'Test',
+        lastName: 'Passenger',
+        email: normalizedEmail,
+        password: 'Passenger123!',
+      })
+      .expect(202);
+    const otp = verificationCodes.get(normalizedEmail);
+    expect(otp).toMatch(/^\d{6}$/);
+    return request(app.getHttpServer())
+      .post('/auth/verify-email')
+      .send({ email: normalizedEmail, otp })
+      .expect(201);
+  }
 
   beforeAll(async () => {
-    const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(EmailService)
+      .useValue(emailService)
+      .compile();
     app = moduleRef.createNestApplication();
     app.use(cookieParser());
     app.useGlobalPipes(
@@ -36,10 +71,9 @@ describe('Authentication and role isolation', () => {
       .expect(200);
     adminToken = adminLogin.body.accessToken;
 
-    const passengerRegistration = await request(app.getHttpServer())
-      .post('/auth/register')
-      .send({ email: `passenger-${randomUUID()}@test.local`, password: 'Passenger123!' })
-      .expect(201);
+    const passengerRegistration = await registerPassenger(
+      `passenger-${randomUUID()}@test.local`,
+    );
     passengerToken = passengerRegistration.body.accessToken;
   });
 
@@ -49,10 +83,7 @@ describe('Authentication and role isolation', () => {
   });
 
   it('returns no refresh token in JSON and sets an HttpOnly SameSite cookie', async () => {
-    const response = await request(app.getHttpServer())
-      .post('/auth/register')
-      .send({ email: `cookie-${randomUUID()}@test.local`, password: 'Passenger123!' })
-      .expect(201);
+    const response = await registerPassenger(`cookie-${randomUUID()}@test.local`);
 
     expect(response.body.refreshToken).toBeUndefined();
     expect(response.body.user.role).toBe('passenger');
@@ -85,10 +116,7 @@ describe('Authentication and role isolation', () => {
   });
 
   it('rotates refresh tokens and revokes the session family when an old token is reused', async () => {
-    const registration = await request(app.getHttpServer())
-      .post('/auth/register')
-      .send({ email: `rotation-${randomUUID()}@test.local`, password: 'Passenger123!' })
-      .expect(201);
+    const registration = await registerPassenger(`rotation-${randomUUID()}@test.local`);
     const firstCookie = registration.headers['set-cookie'][0].split(';')[0];
 
     const refreshed = await request(app.getHttpServer())
@@ -108,7 +136,116 @@ describe('Authentication and role isolation', () => {
   it('enforces the password policy at the validation boundary', async () => {
     await request(app.getHttpServer())
       .post('/auth/register')
-      .send({ email: `short-${randomUUID()}@test.local`, password: 'shortpass' })
+      .send({
+        firstName: 'Short',
+        lastName: 'Password',
+        email: `short-${randomUUID()}@test.local`,
+        password: 'shortpass',
+      })
       .expect(400);
+  });
+
+  it('does not create an account until the emailed OTP is verified', async () => {
+    const email = `otp-${randomUUID()}@test.local`;
+    await request(app.getHttpServer())
+      .post('/auth/register')
+      .send({
+        firstName: 'Email',
+        lastName: 'Verification',
+        email,
+        password: 'Passenger123!',
+      })
+      .expect(202);
+
+    const beforeVerification = await pool.query('SELECT id FROM users WHERE email = $1', [email]);
+    expect(beforeVerification.rowCount).toBe(0);
+
+    await request(app.getHttpServer())
+      .post('/auth/verify-email')
+      .send({ email, otp: verificationCodes.get(email) })
+      .expect(201);
+
+    const afterVerification = await pool.query('SELECT id FROM users WHERE email = $1', [email]);
+    expect(afterVerification.rowCount).toBe(1);
+  });
+
+  it('does not retain an OTP challenge or claim success when SMTP rejects delivery', async () => {
+    const email = `smtp-failure-${randomUUID()}@test.local`;
+    const successfulSender = emailService.sendVerificationOtp;
+    emailService.sendVerificationOtp = async () => {
+      throw new ServiceUnavailableException('SMTP unavailable');
+    };
+
+    try {
+      await request(app.getHttpServer())
+        .post('/auth/register')
+        .send({
+          firstName: 'Delivery',
+          lastName: 'Failure',
+          email,
+          password: 'Passenger123!',
+        })
+        .expect(503);
+    } finally {
+      emailService.sendVerificationOtp = successfulSender;
+    }
+
+    const challenge = await pool.query(
+      'SELECT id FROM email_verification_challenges WHERE lower(email) = lower($1)',
+      [email],
+    );
+    expect(challenge.rowCount).toBe(0);
+  });
+
+  it('rate-limits repeated registration-code requests for the same email', async () => {
+    const email = `cooldown-${randomUUID()}@test.local`;
+    const body = {
+      firstName: 'Rate',
+      lastName: 'Limited',
+      email,
+      password: 'Passenger123!',
+    };
+
+    await request(app.getHttpServer()).post('/auth/register').send(body).expect(202);
+    await request(app.getHttpServer()).post('/auth/register').send(body).expect(429);
+  });
+
+  it('updates only the passenger profile and revokes old sessions after a password change', async () => {
+    const email = `profile-${randomUUID()}@test.local`;
+    const currentPassword = 'Passenger123!';
+    const newPassword = 'UpdatedPassenger123!';
+    const registration = await registerPassenger(email);
+    const token = registration.body.accessToken;
+
+    const updated = await request(app.getHttpServer())
+      .patch('/profile')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ firstName: 'Updated', lastName: 'Passenger', phone: '+94771234567' })
+      .expect(200);
+    expect(updated.body).toMatchObject({
+      email,
+      firstName: 'Updated',
+      lastName: 'Passenger',
+      phone: '+94771234567',
+    });
+
+    await request(app.getHttpServer())
+      .post('/profile/password')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ currentPassword, newPassword })
+      .expect(204);
+
+    await request(app.getHttpServer())
+      .get('/profile')
+      .set('Authorization', `Bearer ${token}`)
+      .expect(401);
+    await request(app.getHttpServer())
+      .post('/auth/login')
+      .send({ email, password: currentPassword })
+      .expect(401);
+    await request(app.getHttpServer())
+      .post('/auth/login')
+      .send({ email, password: newPassword })
+      .expect(200);
   });
 });

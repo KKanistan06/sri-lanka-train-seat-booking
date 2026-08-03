@@ -1,3 +1,5 @@
+version: "3.9"
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -48,7 +50,7 @@ services:
       postgres:
         condition: service_healthy
 
-  # One-shot: seeds the ten passenger-line reference corridors and optional local users.
+  # One-shot: seeds the ten passenger-line reference corridors and optional local administrator.
   seed:
     build:
       context: ./api

@@ -1,9 +1,9 @@
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation } from 'wouter';
 import { useAuth } from '../hooks/useAuth';
 
 export function Navbar() {
   const { user, loading, logout } = useAuth();
-  const navigate = useNavigate();
+  const [, navigate] = useLocation();
 
   return (
     <nav className="bg-rail-700 text-white">
@@ -24,8 +24,8 @@ export function Navbar() {
                   Search
                 </Link>
                 {user?.role === 'passenger' && (
-                  <Link to="/my-bookings" className="hover:text-rail-100">
-                    My bookings
+                  <Link to="/profile" className="hover:text-rail-100">
+                    Profile
                   </Link>
                 )}
               </>

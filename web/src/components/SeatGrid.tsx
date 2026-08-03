@@ -2,20 +2,27 @@ import { SeatAvailability } from '../api/booking';
 
 interface Props {
   seats: SeatAvailability[];
-  selectedSeatId: number | null;
-  onSelect: (seatId: number) => void;
-  bookingInFlightSeatId: number | null;
+  selectedSeatIds: number[];
+  requiredSelection: number;
+  onChange: (seatIds: number[]) => void;
+  bookingInFlight: boolean;
 }
 
 /**
  * Groups seats by coach and renders each as a small grid, colored by
  * availability for the currently searched leg. Unavailable seats are still
- * shown (not hidden) -- they're booked for a *different, non-overlapping*
- * leg, and showing that reinforces the segment-booking model for a user
+ * shown (not hidden) -- they overlap the currently selected leg. Showing
+ * that state reinforces the segment-booking model for a user
  * unfamiliar with it, rather than making it look like the seat simply
- * doesn't exist. See DESIGN_DOC.md section 16.1.
+ * doesn't exist. See README.md, "Segment-aware seat selection".
  */
-export function SeatGrid({ seats, selectedSeatId, onSelect, bookingInFlightSeatId }: Props) {
+export function SeatGrid({
+  seats,
+  selectedSeatIds,
+  requiredSelection,
+  onChange,
+  bookingInFlight,
+}: Props) {
   const byCoach = new Map<string, SeatAvailability[]>();
   for (const seat of seats) {
     const list = byCoach.get(seat.coachNumber) ?? [];
@@ -25,13 +32,15 @@ export function SeatGrid({ seats, selectedSeatId, onSelect, bookingInFlightSeatI
 
   return (
     <div className="space-y-6">
+      <p aria-live="polite" className="text-sm text-slate-600">
+        Selected {selectedSeatIds.length} of {requiredSelection} seats
+      </p>
       {Array.from(byCoach.entries()).map(([coachNumber, coachSeats]) => (
         <div key={coachNumber}>
           <h3 className="text-sm font-medium text-slate-500 mb-2">Coach {coachNumber}</h3>
           <div className="grid grid-cols-6 sm:grid-cols-8 gap-2">
             {coachSeats.map((seat) => {
-              const isSelected = seat.seatId === selectedSeatId;
-              const isBooking = seat.seatId === bookingInFlightSeatId;
+              const isSelected = selectedSeatIds.includes(seat.seatId);
               const base =
                 'aspect-square rounded-md text-xs font-medium flex items-center justify-center border transition-colors';
 
@@ -48,8 +57,18 @@ export function SeatGrid({ seats, selectedSeatId, onSelect, bookingInFlightSeatI
                 <button
                   key={seat.seatId}
                   type="button"
-                  disabled={!seat.available || isBooking}
-                  onClick={() => onSelect(seat.seatId)}
+                  disabled={!seat.available || bookingInFlight}
+                  aria-pressed={isSelected}
+                  aria-label={`Coach ${coachNumber}, seat ${seat.seatNumber}: ${
+                    seat.available ? (isSelected ? 'selected' : 'available') : 'unavailable for this segment'
+                  }`}
+                  onClick={() => {
+                    if (isSelected) {
+                      onChange(selectedSeatIds.filter((seatId) => seatId !== seat.seatId));
+                    } else if (selectedSeatIds.length < requiredSelection) {
+                      onChange([...selectedSeatIds, seat.seatId]);
+                    }
+                  }}
                   className={classes}
                   title={
                     seat.available
@@ -57,7 +76,7 @@ export function SeatGrid({ seats, selectedSeatId, onSelect, bookingInFlightSeatI
                       : `Seat ${seat.seatNumber} — already booked for an overlapping leg`
                   }
                 >
-                  {isBooking ? '…' : seat.seatNumber}
+                  {bookingInFlight && isSelected ? '…' : seat.seatNumber}
                 </button>
               );
             })}

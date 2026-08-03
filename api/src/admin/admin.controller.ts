@@ -22,7 +22,13 @@ export class AdminController {
 
   @Get('revenue')
   getRevenue(@Query() query: RevenueQueryDto) {
-    return this.adminService.getRevenue(query);
+    return this.adminService.getRevenue({
+      routeId: query.routeId,
+      from: query.from,
+      to: query.to,
+      page: query.page,
+      pageSize: query.pageSize,
+    });
   }
 
   @Get('summary')

@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer';
-import { IsInt, Min } from 'class-validator';
+import { IsIn, IsInt, IsOptional, Min } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 
 export class AvailabilityQueryDto {
@@ -14,4 +14,9 @@ export class AvailabilityQueryDto {
   @IsInt()
   @Min(0)
   destination!: number;
+
+  @ApiProperty({ enum: ['first', 'second', 'third'], required: false })
+  @IsOptional()
+  @IsIn(['first', 'second', 'third'])
+  travelClass?: 'first' | 'second' | 'third';
 }

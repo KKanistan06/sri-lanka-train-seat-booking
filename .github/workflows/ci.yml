@@ -27,8 +27,10 @@ jobs:
       DATABASE_URL: postgres://test:test@localhost:5432/booking_test
       JWT_ACCESS_SECRET: ci_access_secret_with_more_than_32_characters
       JWT_REFRESH_SECRET: ci_refresh_secret_with_more_than_32_characters
+      OTP_PEPPER: ci_otp_pepper_secret_with_more_than_32_characters
       CORS_ORIGIN: http://localhost:5173
       NODE_ENV: test
+      EMAIL_DELIVERY_ENABLED: "false"
 
     defaults:
       run:
@@ -45,6 +47,9 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev
 
       - name: Type check
         run: npm run typecheck
@@ -79,6 +84,9 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev
 
       - name: Type check
         run: npm run typecheck

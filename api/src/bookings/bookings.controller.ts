@@ -19,6 +19,7 @@ import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { AuthenticatedUser } from '../auth/jwt.strategy';
 import { BookingsService } from './bookings.service';
 import { CreateBookingDto } from './dto/create-booking.dto';
+import { CreateReservationDto } from './dto/create-reservation.dto';
 
 @ApiTags('bookings')
 @ApiBearerAuth()
@@ -39,6 +40,29 @@ export class BookingsController {
     @Body() dto: CreateBookingDto,
   ) {
     return this.bookingsService.bookSeat(tripId, user, dto);
+  }
+
+  @Post('reservations')
+  @HttpCode(HttpStatus.CREATED)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  createReservation(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: CreateReservationDto,
+  ) {
+    return this.bookingsService.createReservation(user, dto);
+  }
+
+  @Get('reservations/me')
+  listMyReservations(@CurrentUser() user: AuthenticatedUser) {
+    return this.bookingsService.listReservations(user.id);
+  }
+
+  @Delete('reservations/:reservationId')
+  cancelReservation(
+    @Param('reservationId', ParseUUIDPipe) reservationId: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.bookingsService.cancelReservation(reservationId, user);
   }
 
   @Get('bookings/me')

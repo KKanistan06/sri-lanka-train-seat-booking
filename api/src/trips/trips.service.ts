@@ -5,7 +5,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { asc, eq } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import { Pool } from 'pg';
 import { randomUUID } from 'crypto';
 import { DB, Database, PG_POOL } from '../db/db.module';
@@ -25,6 +25,11 @@ export interface JourneyOption {
   routeId: number;
   routeName: string;
   trainName: string;
+  serviceCode: string | null;
+  serviceFrom: string;
+  serviceTo: string;
+  serviceDepartureAt: string;
+  serviceArrivalAt: string;
   departureDate: string;
   departs: string;
   arrives: string;
@@ -50,14 +55,35 @@ export class TripsService {
     if (routeId !== undefined && (!Number.isInteger(routeId) || routeId <= 0)) {
       throw new BadRequestException('routeId must be a positive integer');
     }
-    if (routeId !== undefined) {
-      return this.db
-        .select()
-        .from(trips)
-        .where(eq(trips.routeId, routeId))
-        .orderBy(asc(trips.departureDate));
-    }
-    return this.db.select().from(trips).orderBy(asc(trips.departureDate));
+    const { rows } = await this.pool.query(
+      `SELECT
+         t.id,
+         t.route_id,
+         t.departure_date,
+         t.status,
+         t.train_name,
+         t.service_code,
+         origin_station.name AS service_from,
+         destination_station.name AS service_to,
+         origin_stop.scheduled_departure AS departure_at,
+         destination_stop.scheduled_arrival AS arrival_at
+       FROM trips t
+       JOIN trip_stop_times origin_stop
+         ON origin_stop.trip_id = t.id AND origin_stop.stop_order = 0
+       JOIN stations origin_station ON origin_station.id = origin_stop.station_id
+       JOIN LATERAL (
+         SELECT stop.station_id, stop.scheduled_arrival
+         FROM trip_stop_times stop
+         WHERE stop.trip_id = t.id
+         ORDER BY stop.stop_order DESC
+         LIMIT 1
+       ) destination_stop ON true
+       JOIN stations destination_station ON destination_station.id = destination_stop.station_id
+       WHERE ($1::int IS NULL OR t.route_id = $1)
+       ORDER BY origin_stop.scheduled_departure, t.train_name`,
+      [routeId ?? null],
+    );
+    return rows.map((row: any) => this.mapTripRow(row));
   }
 
   async getTripOrThrow(tripId: string) {
@@ -69,10 +95,11 @@ export class TripsService {
   async createTrip(input: {
     routeId: number;
     departureDate: string;
-    trainName?: string;
+    trainName: string;
     serviceCode?: string;
-    departureTime?: string;
-    direction?: 'forward' | 'reverse';
+    departureTime: string;
+    arrivalTime: string;
+    direction: 'forward' | 'reverse';
   }) {
     const today = new Date().toISOString().slice(0, 10);
     if (input.departureDate < today) {
@@ -84,8 +111,8 @@ export class TripsService {
       .where(eq(routes.id, input.routeId));
     if (!route) throw new NotFoundException(`Route ${input.routeId} not found`);
 
-    const stationResult = await this.pool.query<{ id: number }>(
-      'SELECT id FROM stations WHERE route_id = $1 ORDER BY sequence_index',
+    const stationResult = await this.pool.query<{ id: number; name: string }>(
+      'SELECT id, name FROM stations WHERE route_id = $1 ORDER BY sequence_index',
       [input.routeId],
     );
     if (stationResult.rows.length < 2) {
@@ -93,10 +120,15 @@ export class TripsService {
     }
     const orderedStations =
       input.direction === 'reverse' ? [...stationResult.rows].reverse() : stationResult.rows;
-    const trainName = input.trainName?.trim() || 'Scheduled Service';
+    const trainName = input.trainName.trim();
     const serviceCode = input.serviceCode?.trim() || `ADMIN-${randomUUID()}`;
-    const departureTime = input.departureTime ?? '08:00';
-    const start = new Date(`${input.departureDate}T${departureTime}:00+05:30`);
+    const start = new Date(`${input.departureDate}T${input.departureTime}:00+05:30`);
+    const end = new Date(`${input.departureDate}T${input.arrivalTime}:00+05:30`);
+    if (end.getTime() <= start.getTime()) end.setUTCDate(end.getUTCDate() + 1);
+    const durationMs = end.getTime() - start.getTime();
+    if (durationMs >= 24 * 60 * 60_000) {
+      throw new BadRequestException('arrivalTime must be within 24 hours of departureTime');
+    }
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -107,9 +139,11 @@ export class TripsService {
       );
       const trip = inserted.rows[0];
       for (let stopOrder = 0; stopOrder < orderedStations.length; stopOrder++) {
-        const arrival = new Date(start.getTime() + stopOrder * 15 * 60_000);
+        const progress = stopOrder / (orderedStations.length - 1);
+        const arrival = new Date(start.getTime() + Math.round(durationMs * progress));
+        const isFirst = stopOrder === 0;
         const isLast = stopOrder === orderedStations.length - 1;
-        const departure = isLast ? arrival : new Date(arrival.getTime() + 2 * 60_000);
+        const departure = isFirst || isLast ? arrival : new Date(arrival.getTime() + 2 * 60_000);
         await client.query(
           `INSERT INTO trip_stop_times (
              trip_id, station_id, stop_order, scheduled_arrival, scheduled_departure
@@ -118,7 +152,13 @@ export class TripsService {
         );
       }
       await client.query('COMMIT');
-      return this.mapTripRow(trip);
+      return this.mapTripRow({
+        ...trip,
+        service_from: orderedStations[0].name,
+        service_to: orderedStations[orderedStations.length - 1].name,
+        departure_at: start,
+        arrival_at: end,
+      });
     } catch (error: any) {
       await client.query('ROLLBACK');
       if (error?.code === '23505') {
@@ -262,12 +302,18 @@ export class TripsService {
       origin_index: number;
       destination_index: number;
       is_reference_data: boolean;
+      service_code: string | null;
+      service_from: string;
+      service_to: string;
+      service_departure_at: Date | string;
+      service_arrival_at: Date | string;
     }>(
       `SELECT
          t.id AS trip_id,
          t.route_id,
          r.name AS route_name,
          t.train_name,
+         t.service_code,
          t.departure_date,
          origin_stop.scheduled_departure AS departs,
          destination_stop.scheduled_arrival AS arrives,
@@ -275,7 +321,38 @@ export class TripsService {
          destination_station.name AS to_name,
          origin_station.sequence_index AS origin_index,
          destination_station.sequence_index AS destination_index,
-         r.is_reference_data
+         r.is_reference_data,
+         (
+           SELECT service_origin.name
+           FROM trip_stop_times service_origin_stop
+           JOIN stations service_origin ON service_origin.id = service_origin_stop.station_id
+           WHERE service_origin_stop.trip_id = t.id
+           ORDER BY service_origin_stop.stop_order
+           LIMIT 1
+         ) AS service_from,
+         (
+           SELECT service_destination.name
+           FROM trip_stop_times service_destination_stop
+           JOIN stations service_destination
+             ON service_destination.id = service_destination_stop.station_id
+           WHERE service_destination_stop.trip_id = t.id
+           ORDER BY service_destination_stop.stop_order DESC
+           LIMIT 1
+         ) AS service_to,
+         (
+           SELECT service_origin_stop.scheduled_departure
+           FROM trip_stop_times service_origin_stop
+           WHERE service_origin_stop.trip_id = t.id
+           ORDER BY service_origin_stop.stop_order
+           LIMIT 1
+         ) AS service_departure_at,
+         (
+           SELECT service_destination_stop.scheduled_arrival
+           FROM trip_stop_times service_destination_stop
+           WHERE service_destination_stop.trip_id = t.id
+           ORDER BY service_destination_stop.stop_order DESC
+           LIMIT 1
+         ) AS service_arrival_at
        FROM trips t
        JOIN routes r ON r.id = t.route_id
        JOIN stations origin_station
@@ -333,6 +410,11 @@ export class TripsService {
           routeId: trip.route_id,
           routeName: trip.route_name,
           trainName: trip.train_name,
+          serviceCode: trip.service_code,
+          serviceFrom: trip.service_from,
+          serviceTo: trip.service_to,
+          serviceDepartureAt: new Date(trip.service_departure_at).toISOString(),
+          serviceArrivalAt: new Date(trip.service_arrival_at).toISOString(),
           departureDate: trip.departure_date,
           departs: new Date(trip.departs).toISOString(),
           arrives: new Date(trip.arrives).toISOString(),
@@ -358,6 +440,10 @@ export class TripsService {
       status: row.status,
       trainName: row.train_name,
       serviceCode: row.service_code,
+      serviceFrom: row.service_from,
+      serviceTo: row.service_to,
+      departureAt: new Date(row.departure_at).toISOString(),
+      arrivalAt: new Date(row.arrival_at).toISOString(),
     };
   }
 }

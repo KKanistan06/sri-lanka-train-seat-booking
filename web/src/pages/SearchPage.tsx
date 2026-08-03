@@ -10,7 +10,19 @@ const fieldClass =
   'block w-full min-w-0 border border-slate-300 rounded-md px-3 py-2 text-sm bg-white disabled:bg-slate-100';
 
 function formatTime(value: string) {
-  return new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return new Intl.DateTimeFormat('en-LK', {
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZone: 'Asia/Colombo',
+  }).format(new Date(value));
+}
+
+function formatServiceStart(value: string) {
+  return new Intl.DateTimeFormat('en-LK', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+    timeZone: 'Asia/Colombo',
+  }).format(new Date(value));
 }
 
 function classLabel(value: string) {
@@ -65,8 +77,8 @@ function JourneyTable({
             <thead>
               <tr className="text-left text-slate-500 border-b border-slate-200">
                 <th className="py-2 pr-4">Train name</th>
-                <th className="py-2 pr-4">Departs</th>
-                <th className="py-2 pr-4">Arrives</th>
+                <th className="py-2 pr-4">Segment departs</th>
+                <th className="py-2 pr-4">Segment arrives</th>
                 <th className="py-2 pr-4">Class</th>
                 <th className="py-2 pr-4">Available</th>
                 <th className="py-2 pr-4">Price</th>
@@ -85,7 +97,13 @@ function JourneyTable({
                   >
                     <td className="py-3 pr-4">
                       <span className="font-medium text-slate-800">{option.trainName}</span>
-                      <span className="block text-xs text-slate-500">{option.routeName}</span>
+                      <span className="block text-xs text-slate-500">
+                        {option.serviceFrom} → {option.serviceTo}
+                      </span>
+                      <span className="block text-xs text-slate-500">
+                        {option.serviceCode ? `${option.serviceCode} · ` : ''}Starts{' '}
+                        {formatServiceStart(option.serviceDepartureAt)}
+                      </span>
                     </td>
                     <td className="py-3 pr-4">{formatTime(option.departs)}</td>
                     <td className="py-3 pr-4">{formatTime(option.arrives)}</td>

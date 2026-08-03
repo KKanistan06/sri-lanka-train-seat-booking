@@ -10,12 +10,15 @@ export interface JwtPayload {
   role?: 'passenger' | 'admin';
   type: 'access' | 'refresh';
   jti: string;
+  authVersion?: number;
 }
 
 export interface AuthenticatedUser {
   id: string;
   email: string;
   role: 'passenger' | 'admin';
+  firstName: string | null;
+  lastName: string | null;
 }
 
 @Injectable()
@@ -41,9 +44,15 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
       throw new UnauthorizedException('Wrong token type');
     }
     const user = await this.usersService.findById(payload.sub);
-    if (!user || user.disabledAt) {
+    if (!user || user.disabledAt || payload.authVersion !== user.authVersion) {
       throw new UnauthorizedException('User is unavailable');
     }
-    return { id: user.id, email: user.email, role: user.role as 'passenger' | 'admin' };
+    return {
+      id: user.id,
+      email: user.email,
+      role: user.role as 'passenger' | 'admin',
+      firstName: user.firstName,
+      lastName: user.lastName,
+    };
   }
 }

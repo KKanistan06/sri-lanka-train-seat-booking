@@ -2,7 +2,7 @@
 -- Initial schema for the segment-based seat booking system.
 --
 -- The centerpiece is the `bookings` table's EXCLUDE constraint (§6 of
--- DESIGN_DOC.md): it guarantees, at the storage engine level, that no two
+-- README.md, "Concurrency model"): it guarantees, at the storage engine level, that no two
 -- CONFIRMED bookings for the same trip+seat can have overlapping `leg`
 -- ranges -- even under concurrent transactions -- without any
 -- application-level locking.
@@ -79,7 +79,7 @@ CREATE TABLE IF NOT EXISTS bookings (
     CONSTRAINT bookings_leg_nonempty CHECK (NOT isempty(leg)),
     CONSTRAINT bookings_idempotency_key_unique UNIQUE (idempotency_key),
 
-    -- THE CORE CORRECTNESS GUARANTEE -- see DESIGN_DOC.md §6.
+    -- THE CORE CORRECTNESS GUARANTEE -- see README.md, "Concurrency model".
     CONSTRAINT bookings_no_overlapping_confirmed_legs
         EXCLUDE USING gist (
             trip_id WITH =,
