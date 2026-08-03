@@ -1,277 +1,399 @@
-import { useMemo, useState } from 'react';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { useNavigate } from 'react-router-dom';
+import { FormEvent, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useLocation } from 'wouter';
 import * as api from '../api/booking';
 import { ApiError } from '../api/client';
-import { useAuth } from '../hooks/useAuth';
 import { SeatGrid } from '../components/SeatGrid';
+import { useAuth } from '../hooks/useAuth';
 
 const fieldClass =
   'block w-full min-w-0 border border-slate-300 rounded-md px-3 py-2 text-sm bg-white disabled:bg-slate-100';
 
+function formatTime(value: string) {
+  return new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function classLabel(value: string) {
+  return `${value.charAt(0).toUpperCase()}${value.slice(1)} class`;
+}
+
+function localDateToday() {
+  const now = new Date();
+  const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000);
+  return local.toISOString().slice(0, 10);
+}
+
+function reservationConfirmationMessage(reservation: api.Reservation): string {
+  const prefix = `Reservation ${reservation.id} is confirmed.`;
+  switch (reservation.emailDelivery.status) {
+    case 'accepted':
+      return reservation.emailDelivery.mode === 'capture'
+        ? `${prefix} The confirmation is available in the local email inbox at http://localhost:8025.`
+        : `${prefix} Your SMTP provider accepted the confirmation email for delivery.`;
+    case 'retrying':
+      return `${prefix} The email provider has not accepted the confirmation yet; automatic retry is scheduled.`;
+    case 'failed':
+      return `${prefix} The confirmation email reached its retry limit. The booking remains valid; contact support with the reservation number.`;
+    case 'disabled':
+      return `${prefix} Email delivery is not configured in this environment.`;
+    default:
+      return `${prefix} The confirmation email is waiting for delivery.`;
+  }
+}
+
+function JourneyTable({
+  title,
+  options,
+  passengers,
+  selected,
+  onSelect,
+}: {
+  title: string;
+  options: api.JourneyOption[];
+  passengers: number;
+  selected: api.JourneyOption | null;
+  onSelect: (option: api.JourneyOption) => void;
+}) {
+  return (
+    <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+      <h2 className="font-medium text-slate-800">{title}</h2>
+      {options.length === 0 ? (
+        <p className="text-sm text-slate-500">No scheduled trains match this journey.</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[760px] text-sm">
+            <thead>
+              <tr className="text-left text-slate-500 border-b border-slate-200">
+                <th className="py-2 pr-4">Train name</th>
+                <th className="py-2 pr-4">Departs</th>
+                <th className="py-2 pr-4">Arrives</th>
+                <th className="py-2 pr-4">Class</th>
+                <th className="py-2 pr-4">Available</th>
+                <th className="py-2 pr-4">Price</th>
+                <th className="py-2">Selection</th>
+              </tr>
+            </thead>
+            <tbody>
+              {options.map((option) => {
+                const chosen =
+                  selected?.tripId === option.tripId &&
+                  selected.travelClass === option.travelClass;
+                return (
+                  <tr
+                    key={`${option.tripId}-${option.travelClass}`}
+                    className="border-b border-slate-100"
+                  >
+                    <td className="py-3 pr-4">
+                      <span className="font-medium text-slate-800">{option.trainName}</span>
+                      <span className="block text-xs text-slate-500">{option.routeName}</span>
+                    </td>
+                    <td className="py-3 pr-4">{formatTime(option.departs)}</td>
+                    <td className="py-3 pr-4">{formatTime(option.arrives)}</td>
+                    <td className="py-3 pr-4">{classLabel(option.travelClass)}</td>
+                    <td className="py-3 pr-4">{option.available}</td>
+                    <td className="py-3 pr-4">LKR {option.price.toFixed(2)}</td>
+                    <td className="py-3">
+                      <button
+                        type="button"
+                        disabled={option.available < passengers}
+                        onClick={() => onSelect(option)}
+                        className="border border-rail-300 text-rail-700 disabled:text-slate-400 disabled:border-slate-200 rounded-md px-3 py-1"
+                      >
+                        {option.available < passengers ? 'Not enough seats' : chosen ? 'Selected' : 'Select'}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function SearchPage() {
   const { user } = useAuth();
-  const navigate = useNavigate();
+  const [, navigate] = useLocation();
   const queryClient = useQueryClient();
+  const today = localDateToday();
+  const [date, setDate] = useState(today);
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const [passengers, setPassengers] = useState(1);
+  const [returnEnabled, setReturnEnabled] = useState(false);
+  const [returnDate, setReturnDate] = useState(today);
+  const [results, setResults] = useState<api.JourneySearchResponse | null>(null);
+  const [selectedOutbound, setSelectedOutbound] = useState<api.JourneyOption | null>(null);
+  const [selectedReturn, setSelectedReturn] = useState<api.JourneyOption | null>(null);
+  const [outboundSeats, setOutboundSeats] = useState<number[]>([]);
+  const [returnSeats, setReturnSeats] = useState<number[]>([]);
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [reservationError, setReservationError] = useState<string | null>(null);
+  const [reservationAttemptKey, setReservationAttemptKey] = useState(() => crypto.randomUUID());
 
-  const [routeId, setRouteId] = useState<number | ''>('');
-  const [tripId, setTripId] = useState('');
-  const [origin, setOrigin] = useState<number | ''>('');
-  const [destination, setDestination] = useState<number | ''>('');
-  const [selectedSeatId, setSelectedSeatId] = useState<number | null>(null);
-  const [conflictMessage, setConflictMessage] = useState<string | null>(null);
-  const [confirmedMessage, setConfirmedMessage] = useState<string | null>(null);
-
-  const routesQuery = useQuery({ queryKey: ['routes'], queryFn: api.listRoutes });
-  const selectedRoute = routesQuery.data?.find((route) => route.id === routeId);
-  const stationsQuery = useQuery({
-    queryKey: ['stations', routeId],
-    queryFn: () => api.listStations(routeId as number),
-    enabled: routeId !== '',
-  });
-  const tripsQuery = useQuery({
-    queryKey: ['trips', routeId],
-    queryFn: () => api.listTrips(routeId as number),
-    enabled: routeId !== '',
-  });
-  const today = new Date().toISOString().slice(0, 10);
-  const scheduledTrips = (tripsQuery.data ?? []).filter(
-    (trip) => trip.status === 'scheduled' && trip.departureDate >= today,
-  );
-
-  const resetJourney = () => {
-    setTripId('');
-    setOrigin('');
-    setDestination('');
-    setSelectedSeatId(null);
-    setConflictMessage(null);
-    setConfirmedMessage(null);
+  const resetReservationAttempt = () => {
+    setReservationAttemptKey(crypto.randomUUID());
+    setReservationError(null);
+    setMessage(null);
   };
 
-  const canSearch = tripId !== '' && origin !== '' && destination !== '' && origin < destination;
-  const availabilityQuery = useQuery({
-    queryKey: ['availability', tripId, origin, destination],
-    queryFn: () => api.getAvailability(tripId, origin as number, destination as number),
-    enabled: canSearch,
+  const clearSearchSelection = () => {
+    setResults(null);
+    setSelectedOutbound(null);
+    setSelectedReturn(null);
+    setOutboundSeats([]);
+    setReturnSeats([]);
+    resetReservationAttempt();
+  };
+
+  const stationsQuery = useQuery({
+    queryKey: ['network-stations'],
+    queryFn: api.listNetworkStations,
   });
 
-  const bookingMutation = useMutation({
-    mutationFn: (seatId: number) =>
-      api.bookSeat(tripId, {
-        seatId,
-        origin: origin as number,
-        destination: destination as number,
+  const searchMutation = useMutation({
+    mutationFn: () =>
+      api.searchJourneys({
+        date,
+        from,
+        to,
+        passengers,
+        returnDate: returnEnabled ? returnDate : undefined,
       }),
-    onMutate: () => {
-      setConflictMessage(null);
-      setConfirmedMessage(null);
+    onSuccess: (response) => {
+      setResults(response);
+      setSelectedOutbound(null);
+      setSelectedReturn(null);
+      setOutboundSeats([]);
+      setReturnSeats([]);
+      setMessage(null);
+      setError(null);
+      setReservationError(null);
+      setReservationAttemptKey(crypto.randomUUID());
     },
-    onSuccess: (booking) => {
-      setConfirmedMessage(
-        `Booked seat ${booking.seatNumber} in coach ${booking.coachNumber}, ${booking.originName} to ${booking.destinationName}, for LKR ${booking.fare}.`,
-      );
-      setSelectedSeatId(null);
-      queryClient.invalidateQueries({ queryKey: ['availability', tripId, origin, destination] });
-      queryClient.invalidateQueries({ queryKey: ['my-bookings'] });
+    onError: (failure) => {
+      setResults(null);
+      setError(failure instanceof ApiError ? failure.message : 'Unable to search for trains.');
     },
-    onError: (error) => {
-      if (error instanceof ApiError && error.status === 409) {
-        setConflictMessage('That seat is no longer available for this leg. Choose another seat.');
-      } else if (error instanceof ApiError && error.status === 401) {
+  });
+
+  const outboundAvailability = useQuery({
+    queryKey: [
+      'availability',
+      selectedOutbound?.tripId,
+      selectedOutbound?.originIndex,
+      selectedOutbound?.destinationIndex,
+      selectedOutbound?.travelClass,
+    ],
+    queryFn: () =>
+      api.getAvailability(
+        selectedOutbound!.tripId,
+        selectedOutbound!.originIndex,
+        selectedOutbound!.destinationIndex,
+        selectedOutbound!.travelClass,
+      ),
+    enabled: Boolean(selectedOutbound),
+  });
+
+  const returnAvailability = useQuery({
+    queryKey: [
+      'availability',
+      selectedReturn?.tripId,
+      selectedReturn?.originIndex,
+      selectedReturn?.destinationIndex,
+      selectedReturn?.travelClass,
+    ],
+    queryFn: () =>
+      api.getAvailability(
+        selectedReturn!.tripId,
+        selectedReturn!.originIndex,
+        selectedReturn!.destinationIndex,
+        selectedReturn!.travelClass,
+      ),
+    enabled: Boolean(selectedReturn),
+  });
+
+  const reservationMutation = useMutation({
+    mutationFn: () =>
+      api.createReservation({
+        passengerCount: passengers,
+        idempotencyKey: reservationAttemptKey,
+        journeys: [
+          {
+            tripId: selectedOutbound!.tripId,
+            origin: selectedOutbound!.originIndex,
+            destination: selectedOutbound!.destinationIndex,
+            travelClass: selectedOutbound!.travelClass,
+            seatIds: outboundSeats,
+          },
+          ...(selectedReturn
+            ? [
+                {
+                  tripId: selectedReturn.tripId,
+                  origin: selectedReturn.originIndex,
+                  destination: selectedReturn.destinationIndex,
+                  travelClass: selectedReturn.travelClass,
+                  seatIds: returnSeats,
+                },
+              ]
+            : []),
+        ],
+      }),
+    onSuccess: async (reservation) => {
+      setMessage(reservationConfirmationMessage(reservation));
+      setReservationError(null);
+      setReservationAttemptKey(crypto.randomUUID());
+      setOutboundSeats([]);
+      setReturnSeats([]);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['availability'] }),
+        queryClient.invalidateQueries({ queryKey: ['reservations'] }),
+      ]);
+    },
+    onError: (failure) => {
+      if (failure instanceof ApiError && failure.status === 401) {
         navigate('/login');
       } else {
-        setConflictMessage(error instanceof ApiError ? error.message : 'Booking failed. Try again.');
+        setReservationError(
+          failure instanceof ApiError
+            ? failure.message
+            : 'Reservation failed. No seats were booked.',
+        );
       }
-      queryClient.invalidateQueries({ queryKey: ['availability', tripId, origin, destination] });
-      setSelectedSeatId(null);
+      queryClient.invalidateQueries({ queryKey: ['availability'] });
     },
   });
 
-  const destinationOptions = useMemo(() => {
-    if (!stationsQuery.data || origin === '') return stationsQuery.data ?? [];
-    return stationsQuery.data.filter((current) => current.sequenceIndex > origin);
-  }, [stationsQuery.data, origin]);
+  const submitSearch = (event: FormEvent) => {
+    event.preventDefault();
+    setError(null);
+    if (from === to) {
+      setError('Choose two different stations.');
+      return;
+    }
+    searchMutation.mutate();
+  };
+
+  const seatsReady =
+    Boolean(selectedOutbound) &&
+    outboundSeats.length === passengers &&
+    (!returnEnabled || (Boolean(selectedReturn) && returnSeats.length === passengers));
+  const estimatedTotal =
+    passengers * ((selectedOutbound?.price ?? 0) + (selectedReturn?.price ?? 0));
+  const eligibleReturnOptions = (results?.return ?? []).filter(
+    (option) =>
+      !selectedOutbound ||
+      new Date(option.departs).getTime() > new Date(selectedOutbound.arrives).getTime(),
+  );
 
   return (
-    <main className="max-w-4xl mx-auto px-4 py-8 space-y-7">
+    <main className="max-w-5xl mx-auto px-4 py-8 space-y-7">
       <header>
-        <h1 className="text-xl font-semibold text-slate-800">Find and book a seat</h1>
+        <h1 className="text-xl font-semibold text-slate-800">Find scheduled trains</h1>
         <p className="text-sm text-slate-500 mt-2">
-          Select a railway corridor, trip, origin, and destination. Availability is calculated for
-          that exact segment.
+          Search by station and date, choose up to five passengers, then select the same number of seats.
         </p>
       </header>
 
-      <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-5">
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+      <form onSubmit={submitSearch} className="bg-white border border-slate-200 rounded-lg p-5 space-y-5">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
           <div className="min-w-0">
-            <label htmlFor="route" className="block text-sm text-slate-600 mb-2">
-              Railway corridor
-            </label>
-            <select
-              id="route"
-              value={routeId}
-              onChange={(event) => {
-                setRouteId(event.target.value === '' ? '' : Number(event.target.value));
-                resetJourney();
-              }}
-              className={fieldClass}
-            >
-              <option value="">Select a corridor…</option>
-              {routesQuery.data?.map((route) => (
-                <option key={route.id} value={route.id}>
-                  {route.name}
-                </option>
-              ))}
+            <label htmlFor="travel-date" className="block text-sm text-slate-600 mb-2">Date</label>
+            <input id="travel-date" type="date" min={today} required value={date} onChange={(event) => { const nextDate = event.target.value; setDate(nextDate); if (returnDate < nextDate) setReturnDate(nextDate); clearSearchSelection(); }} className={fieldClass} />
+          </div>
+          <div className="min-w-0">
+            <label htmlFor="from-station" className="block text-sm text-slate-600 mb-2">From</label>
+            <select id="from-station" required value={from} onChange={(event) => { setFrom(event.target.value); clearSearchSelection(); }} className={fieldClass}>
+              <option value="">Choose station</option>
+              {stationsQuery.data?.map((station) => <option key={station.name} value={station.name}>{station.name}</option>)}
             </select>
           </div>
-
           <div className="min-w-0">
-            <label htmlFor="trip" className="block text-sm text-slate-600 mb-2">
-              Departure date
-            </label>
-            <select
-              id="trip"
-              value={tripId}
-              onChange={(event) => {
-                setTripId(event.target.value);
-                setSelectedSeatId(null);
-                setConflictMessage(null);
-                setConfirmedMessage(null);
-              }}
-              disabled={routeId === '' || tripsQuery.isLoading}
-              className={fieldClass}
-            >
-              <option value="">Select a trip…</option>
-              {scheduledTrips.map((trip) => (
-                <option key={trip.id} value={trip.id}>
-                  {trip.departureDate}
-                </option>
-              ))}
+            <label htmlFor="to-station" className="block text-sm text-slate-600 mb-2">To</label>
+            <select id="to-station" required value={to} onChange={(event) => { setTo(event.target.value); clearSearchSelection(); }} className={fieldClass}>
+              <option value="">Choose station</option>
+              {stationsQuery.data?.map((station) => <option key={station.name} value={station.name}>{station.name}</option>)}
             </select>
           </div>
-
           <div className="min-w-0">
-            <label htmlFor="origin" className="block text-sm text-slate-600 mb-2">
-              From
-            </label>
-            <select
-              id="origin"
-              value={origin}
-              onChange={(event) => {
-                setOrigin(event.target.value === '' ? '' : Number(event.target.value));
-                setDestination('');
-                setSelectedSeatId(null);
-              }}
-              disabled={routeId === '' || stationsQuery.isLoading}
-              className={fieldClass}
-            >
-              <option value="">Origin station…</option>
-              {stationsQuery.data?.map((current) => (
-                <option key={current.id} value={current.sequenceIndex}>
-                  {current.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="min-w-0">
-            <label htmlFor="destination" className="block text-sm text-slate-600 mb-2">
-              To
-            </label>
-            <select
-              id="destination"
-              value={destination}
-              onChange={(event) => {
-                setDestination(event.target.value === '' ? '' : Number(event.target.value));
-                setSelectedSeatId(null);
-              }}
-              disabled={origin === ''}
-              className={fieldClass}
-            >
-              <option value="">Destination station…</option>
-              {destinationOptions.map((current) => (
-                <option key={current.id} value={current.sequenceIndex}>
-                  {current.name}
-                </option>
-              ))}
+            <label htmlFor="passengers" className="block text-sm text-slate-600 mb-2">Number of passengers</label>
+            <select id="passengers" value={passengers} onChange={(event) => { setPassengers(Number(event.target.value)); clearSearchSelection(); }} className={fieldClass}>
+              {[1, 2, 3, 4, 5].map((count) => <option key={count} value={count}>{count}</option>)}
             </select>
           </div>
         </div>
 
-        {routeId !== '' && !tripsQuery.isLoading && scheduledTrips.length === 0 && (
-          <p className="text-sm text-amber-700">No scheduled trips are available for this corridor.</p>
-        )}
-        {selectedRoute?.isReferenceData && (
-          <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-md px-3 py-2">
-            Reference environment: trip dates, consists, seats, and fares are test data, not live Sri
-            Lanka Railways inventory.
-          </p>
-        )}
-        {(routesQuery.isError || stationsQuery.isError || tripsQuery.isError) && (
-          <p className="text-sm text-red-600">Unable to load route data. Please try again.</p>
-        )}
-      </section>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-5 items-end">
+          <label className="flex items-center gap-3 text-sm text-slate-700 py-2">
+            <input type="checkbox" checked={returnEnabled} onChange={(event) => { setReturnEnabled(event.target.checked); clearSearchSelection(); }} />
+            Return journey
+          </label>
+          {returnEnabled && (
+            <div className="min-w-0">
+              <label htmlFor="return-date" className="block text-sm text-slate-600 mb-2">Return date</label>
+              <input id="return-date" type="date" min={date} required value={returnDate} onChange={(event) => { setReturnDate(event.target.value); clearSearchSelection(); }} className={fieldClass} />
+            </div>
+          )}
+        </div>
+        {error && <p className="text-sm text-red-600">{error}</p>}
+        <button type="submit" disabled={searchMutation.isPending || stationsQuery.isLoading} className="bg-rail-600 hover:bg-rail-500 disabled:opacity-50 text-white rounded-md px-4 py-2 text-sm font-medium">
+          {searchMutation.isPending ? 'Searching…' : 'Search trains'}
+        </button>
+      </form>
 
-      {canSearch && (
+      {results && (
+        <>
+          <JourneyTable title="Outbound trains" options={results.outbound} passengers={passengers} selected={selectedOutbound} onSelect={(option) => { setSelectedOutbound(option); setOutboundSeats([]); if (selectedReturn && new Date(selectedReturn.departs).getTime() <= new Date(option.arrives).getTime()) { setSelectedReturn(null); setReturnSeats([]); } resetReservationAttempt(); }} />
+          {returnEnabled && <JourneyTable title="Return trains" options={eligibleReturnOptions} passengers={passengers} selected={selectedReturn} onSelect={(option) => { setSelectedReturn(option); setReturnSeats([]); resetReservationAttempt(); }} />}
+        </>
+      )}
+
+      {selectedOutbound && (
         <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-5">
-          {availabilityQuery.isLoading && <p className="text-sm text-slate-500">Loading seats…</p>}
-          {availabilityQuery.isError && (
-            <p className="text-sm text-red-600">
-              {availabilityQuery.error instanceof ApiError
-                ? availabilityQuery.error.message
-                : 'Unable to load availability.'}
-            </p>
-          )}
-
-          {availabilityQuery.data && (
-            <>
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-baseline sm:justify-between">
-                <h2 className="font-medium text-slate-800">Seats for this segment</h2>
-                <span className="text-sm text-slate-600">
-                  Fare: <span className="font-semibold">LKR {availabilityQuery.data.fare}</span>
-                </span>
-              </div>
-
-              {conflictMessage && (
-                <p className="text-sm bg-amber-50 border border-amber-200 text-amber-800 rounded-md px-3 py-2">
-                  {conflictMessage}
-                </p>
-              )}
-              {confirmedMessage && (
-                <p className="text-sm bg-rail-50 border border-rail-100 text-rail-700 rounded-md px-3 py-2">
-                  {confirmedMessage}
-                </p>
-              )}
-
-              <SeatGrid
-                seats={availabilityQuery.data.seats}
-                selectedSeatId={selectedSeatId}
-                onSelect={setSelectedSeatId}
-                bookingInFlightSeatId={bookingMutation.isPending ? selectedSeatId : null}
-              />
-
-              <button
-                type="button"
-                disabled={!selectedSeatId || bookingMutation.isPending}
-                onClick={() => {
-                  if (!user) {
-                    navigate('/login');
-                    return;
-                  }
-                  if (user.role !== 'passenger') {
-                    navigate('/admin');
-                    return;
-                  }
-                  if (selectedSeatId) bookingMutation.mutate(selectedSeatId);
-                }}
-                className="bg-rail-600 hover:bg-rail-500 disabled:opacity-50 text-white rounded-md px-4 py-2 text-sm font-medium"
-              >
-                {bookingMutation.isPending ? 'Booking…' : user ? 'Book selected seat' : 'Log in to book'}
-              </button>
-            </>
-          )}
+          <h2 className="font-medium text-slate-800">Outbound seats — {selectedOutbound.trainName}</h2>
+          {outboundAvailability.isLoading ? <p className="text-sm text-slate-500">Loading seats…</p> : outboundAvailability.data ? (
+            <SeatGrid seats={outboundAvailability.data.seats} selectedSeatIds={outboundSeats} requiredSelection={passengers} onChange={(seats) => { setOutboundSeats(seats); resetReservationAttempt(); }} bookingInFlight={reservationMutation.isPending} />
+          ) : <p className="text-sm text-red-600">Unable to load outbound seats.</p>}
         </section>
+      )}
+
+      {selectedReturn && (
+        <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-5">
+          <h2 className="font-medium text-slate-800">Return seats — {selectedReturn.trainName}</h2>
+          {returnAvailability.isLoading ? <p className="text-sm text-slate-500">Loading seats…</p> : returnAvailability.data ? (
+            <SeatGrid seats={returnAvailability.data.seats} selectedSeatIds={returnSeats} requiredSelection={passengers} onChange={(seats) => { setReturnSeats(seats); resetReservationAttempt(); }} bookingInFlight={reservationMutation.isPending} />
+          ) : <p className="text-sm text-red-600">Unable to load return seats.</p>}
+        </section>
+      )}
+
+      {selectedOutbound && (!returnEnabled || selectedReturn) && (
+        <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+          <p className="text-sm text-slate-600">Estimated total: <span className="font-semibold">LKR {estimatedTotal.toFixed(2)}</span></p>
+          {message && <p className="text-sm text-rail-700 bg-rail-50 border border-rail-100 rounded-md px-3 py-2">{message}</p>}
+          {reservationError && <p className="text-sm text-red-600 bg-red-50 border border-red-200 rounded-md px-3 py-2">{reservationError}</p>}
+          <button
+            type="button"
+            disabled={!seatsReady || reservationMutation.isPending}
+            onClick={() => {
+              if (!user) navigate('/login');
+              else if (user.role !== 'passenger') navigate('/admin');
+              else reservationMutation.mutate();
+            }}
+            className="bg-rail-600 hover:bg-rail-500 disabled:opacity-50 text-white rounded-md px-4 py-2 text-sm font-medium"
+          >
+            {reservationMutation.isPending ? 'Confirming…' : user ? 'Confirm reservation' : 'Log in to reserve'}
+          </button>
+          <p className="text-xs text-slate-500">All selected seats are committed together. If one seat conflicts, none are booked.</p>
+        </section>
+      )}
+
+      {results && [...results.outbound, ...(results.return ?? [])].some((option) => option.isReferenceData) && (
+        <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-md px-3 py-2">
+          Reference environment: schedules, consists, and fares shown here are test data, not live Sri Lanka Railways inventory.
+        </p>
       )}
     </main>
   );
