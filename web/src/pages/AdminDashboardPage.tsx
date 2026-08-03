@@ -11,6 +11,9 @@ export function AdminDashboardPage() {
   const [routeId, setRouteId] = useState<number | ''>('');
   const [tripId, setTripId] = useState('');
   const [departureDate, setDepartureDate] = useState('');
+  const [trainName, setTrainName] = useState('');
+  const [departureTime, setDepartureTime] = useState('08:00');
+  const [direction, setDirection] = useState<'forward' | 'reverse'>('forward');
   const [scheduleMessage, setScheduleMessage] = useState<string | null>(null);
 
   const routesQuery = useQuery({ queryKey: ['routes'], queryFn: api.listRoutes });
@@ -32,10 +35,18 @@ export function AdminDashboardPage() {
   });
 
   const createTripMutation = useMutation({
-    mutationFn: () => api.createTrip(routeId as number, departureDate),
+    mutationFn: () =>
+      api.createTrip({
+        routeId: routeId as number,
+        departureDate,
+        trainName,
+        departureTime,
+        direction,
+      }),
     onSuccess: async () => {
       setScheduleMessage('Trip created.');
       setDepartureDate('');
+      setTrainName('');
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['trips', routeId] }),
         queryClient.invalidateQueries({ queryKey: ['admin-summary'] }),
@@ -176,14 +187,15 @@ export function AdminDashboardPage() {
               <option value="">Select a trip…</option>
               {tripsQuery.data?.map((trip) => (
                 <option key={trip.id} value={trip.id}>
-                  {trip.departureDate} ({trip.status})
+                  {trip.departureDate} — {trip.trainName} ({trip.status})
                 </option>
               ))}
             </select>
           </div>
         </div>
 
-        <form onSubmit={submitTrip} className="grid grid-cols-1 md:grid-cols-[1fr_auto] gap-4 items-end">
+        <form onSubmit={submitTrip} className="space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="min-w-0">
             <label htmlFor="departure-date" className="block text-sm text-slate-600 mb-2">
               New trip departure date
@@ -198,9 +210,31 @@ export function AdminDashboardPage() {
               className={fieldClass}
             />
           </div>
+          <div className="min-w-0">
+            <label htmlFor="train-name" className="block text-sm text-slate-600 mb-2">
+              Train name
+            </label>
+            <input id="train-name" required maxLength={120} value={trainName} onChange={(event) => setTrainName(event.target.value)} className={fieldClass} />
+          </div>
+          <div className="min-w-0">
+            <label htmlFor="departure-time" className="block text-sm text-slate-600 mb-2">
+              Starting time
+            </label>
+            <input id="departure-time" type="time" required value={departureTime} onChange={(event) => setDepartureTime(event.target.value)} className={fieldClass} />
+          </div>
+          <div className="min-w-0">
+            <label htmlFor="direction" className="block text-sm text-slate-600 mb-2">
+              Direction
+            </label>
+            <select id="direction" value={direction} onChange={(event) => setDirection(event.target.value as 'forward' | 'reverse')} className={fieldClass}>
+              <option value="forward">Forward</option>
+              <option value="reverse">Reverse</option>
+            </select>
+          </div>
+          </div>
           <button
             type="submit"
-            disabled={routeId === '' || !departureDate || createTripMutation.isPending}
+            disabled={routeId === '' || !departureDate || !trainName || createTripMutation.isPending}
             className="bg-rail-600 hover:bg-rail-500 disabled:opacity-50 text-white rounded-md px-4 py-2 text-sm font-medium"
           >
             {createTripMutation.isPending ? 'Creating…' : 'Create trip'}
