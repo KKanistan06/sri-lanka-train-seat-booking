@@ -14,6 +14,8 @@ const RESERVED_COACHES = 3;
 const UNRESERVED_COACHES = 5;
 const SEATS_PER_RESERVED_COACH = 48;
 const REFERENCE_FARE_PER_SEGMENT_LKR = '100.00';
+const REFERENCE_DAYS_AHEAD = 14;
+const MINUTES_BETWEEN_REFERENCE_STOPS = 15;
 
 const NETWORK_REPORT_SOURCE =
   'https://www.railway.gov.lk/web/images/pdf/admin%20report_2023.pdf';
@@ -286,6 +288,64 @@ async function upsertRoute(client: PoolClient, routeSeed: RouteSeed): Promise<nu
   return route.id;
 }
 
+function scheduledTime(date: string, startMinutes: number, stopOrder: number): string {
+  const value = new Date(`${date}T00:00:00+05:30`);
+  value.setUTCMinutes(
+    value.getUTCMinutes() + startMinutes + stopOrder * MINUTES_BETWEEN_REFERENCE_STOPS,
+  );
+  return value.toISOString();
+}
+
+async function seedReferenceTrip(
+  client: PoolClient,
+  routeId: number,
+  routeSeed: RouteSeed,
+  departureDate: string,
+  direction: 'forward' | 'reverse',
+) {
+  const directionCode = direction === 'forward' ? 'FWD' : 'REV';
+  const serviceCode = `${routeSeed.code}-${directionCode}`;
+  const trainName = `${routeSeed.code} Reference ${direction === 'forward' ? 'Outbound' : 'Return'}`;
+  const startMinutes = direction === 'forward' ? 5 * 60 + 30 : 13 * 60 + 30;
+
+  const tripResult = await client.query<{ id: string }>(
+    `INSERT INTO trips (route_id, departure_date, status, train_name, service_code)
+     VALUES ($1, $2, 'scheduled', $3, $4)
+     ON CONFLICT (route_id, departure_date, service_code)
+       WHERE service_code IS NOT NULL
+     DO UPDATE SET train_name = EXCLUDED.train_name, status = 'scheduled'
+     RETURNING id`,
+    [routeId, departureDate, trainName, serviceCode],
+  );
+  const tripId = tripResult.rows[0].id;
+
+  const stationRows = await client.query<{ id: number; sequence_index: number }>(
+    `SELECT id, sequence_index FROM stations WHERE route_id = $1 ORDER BY sequence_index`,
+    [routeId],
+  );
+  const orderedStations =
+    direction === 'forward' ? stationRows.rows : [...stationRows.rows].reverse();
+
+  for (let stopOrder = 0; stopOrder < orderedStations.length; stopOrder++) {
+    const current = orderedStations[stopOrder];
+    const arrival = scheduledTime(departureDate, startMinutes, stopOrder);
+    const isLast = stopOrder === orderedStations.length - 1;
+    const departure = isLast
+      ? arrival
+      : scheduledTime(departureDate, startMinutes + 2, stopOrder);
+    await client.query(
+      `INSERT INTO trip_stop_times (
+         trip_id, station_id, stop_order, scheduled_arrival, scheduled_departure
+       ) VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (trip_id, station_id) DO UPDATE SET
+         stop_order = EXCLUDED.stop_order,
+         scheduled_arrival = EXCLUDED.scheduled_arrival,
+         scheduled_departure = EXCLUDED.scheduled_departure`,
+      [tripId, current.id, stopOrder, arrival, departure],
+    );
+  }
+}
+
 async function seedRoute(client: PoolClient, routeSeed: RouteSeed, tripDates: string[]) {
   const routeId = await upsertRoute(client, routeSeed);
 
@@ -311,6 +371,7 @@ async function seedRoute(client: PoolClient, routeSeed: RouteSeed, tripDates: st
 
   for (let number = 1; number <= RESERVED_COACHES; number++) {
     const coachNumber = `R${number}`;
+    const travelClass = number === 1 ? 'first' : number === 2 ? 'second' : 'third';
     let coach = (
       await client.query<{ id: number }>(
         'SELECT id FROM coaches WHERE route_id = $1 AND coach_number = $2',
@@ -326,6 +387,10 @@ async function seedRoute(client: PoolClient, routeSeed: RouteSeed, tripDates: st
         )
       ).rows[0];
     }
+    await client.query('UPDATE coaches SET travel_class = $2 WHERE id = $1', [
+      coach.id,
+      travelClass,
+    ]);
 
     for (let seatNumber = 1; seatNumber <= SEATS_PER_RESERVED_COACH; seatNumber++) {
       await client.query(
@@ -339,24 +404,20 @@ async function seedRoute(client: PoolClient, routeSeed: RouteSeed, tripDates: st
 
   for (let number = 1; number <= UNRESERVED_COACHES; number++) {
     await client.query(
-      `INSERT INTO coaches (route_id, coach_number, type)
-       VALUES ($1, $2, 'unreserved')
-       ON CONFLICT (route_id, coach_number) DO NOTHING`,
+      `INSERT INTO coaches (route_id, coach_number, type, travel_class)
+       VALUES ($1, $2, 'unreserved', 'third')
+       ON CONFLICT (route_id, coach_number) DO UPDATE SET travel_class = 'third'`,
       [routeId, `U${number}`],
     );
   }
 
   for (const departureDate of tripDates) {
-    await client.query(
-      `INSERT INTO trips (route_id, departure_date, status)
-       VALUES ($1, $2, 'scheduled')
-       ON CONFLICT (route_id, departure_date) DO NOTHING`,
-      [routeId, departureDate],
-    );
+    await seedReferenceTrip(client, routeId, routeSeed, departureDate, 'forward');
+    await seedReferenceTrip(client, routeId, routeSeed, departureDate, 'reverse');
   }
 
   console.log(
-    `[seed] ${routeSeed.code}: ${routeSeed.stations.length} stations, ${tripDates.length} reference trips`,
+    `[seed] ${routeSeed.code}: ${routeSeed.stations.length} stations, ${tripDates.length * 2} reference trips`,
   );
 }
 
@@ -389,28 +450,60 @@ async function seedLocalUsers(client: PoolClient) {
     const email = user.email.trim().toLowerCase();
     const hash = await bcrypt.hash(user.password, 12);
     await client.query(
-      `INSERT INTO users (email, password_hash, role)
-       VALUES ($1, $2, $3)
+      `INSERT INTO users (
+         email, password_hash, role, first_name, last_name, email_verified_at
+       ) VALUES ($1, $2, $3, $4, $5, now())
        ON CONFLICT DO NOTHING`,
-      [email, hash, user.role],
+      [email, hash, user.role, user.role === 'admin' ? 'Local' : 'Demo', user.role === 'admin' ? 'Admin' : 'Passenger'],
     );
     console.log(`[seed] ensured local ${user.role} account ${email}`);
   }
 }
 
-async function main() {
-  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is not set');
-  const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-  const client = await pool.connect();
+function buildReferenceTripDates(daysAhead = REFERENCE_DAYS_AHEAD): string[] {
   const dateFromNow = (days: number) => {
     const value = new Date();
     value.setUTCDate(value.getUTCDate() + days);
     return value.toISOString().slice(0, 10);
   };
-  const tripDates = [dateFromNow(14), dateFromNow(21)];
+
+  return Array.from({ length: daysAhead }, (_, index) => dateFromNow(index + 1));
+}
+
+async function resetReferenceData(client: PoolClient) {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Refusing to reset reference data in production');
+  }
+  if (process.env.CONFIRM_REFERENCE_RESET !== 'RESET_REFERENCE_DATA') {
+    throw new Error(
+      'Set CONFIRM_REFERENCE_RESET=RESET_REFERENCE_DATA to confirm the local data reset',
+    );
+  }
+
+  await client.query('DELETE FROM notification_outbox');
+  await client.query('DELETE FROM bookings');
+  await client.query('DELETE FROM reservations');
+  await client.query('DELETE FROM email_verification_challenges');
+  await client.query('DELETE FROM refresh_sessions');
+  await client.query("DELETE FROM users WHERE role <> 'admin'");
+  await client.query('DELETE FROM trip_stop_times');
+  await client.query('DELETE FROM trips');
+  await client.query('DELETE FROM segment_fares');
+  await client.query('DELETE FROM seats');
+  await client.query('DELETE FROM coaches');
+  await client.query('DELETE FROM stations');
+  await client.query('DELETE FROM routes');
+}
+
+export async function seedDatabase(options: { reset?: boolean } = {}) {
+  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is not set');
+  const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+  const client = await pool.connect();
+  const tripDates = buildReferenceTripDates();
 
   try {
     await client.query('BEGIN');
+    if (options.reset) await resetReferenceData(client);
     for (const routeSeed of ROUTES) await seedRoute(client, routeSeed, tripDates);
     await seedLocalUsers(client);
     await client.query('COMMIT');
@@ -426,7 +519,9 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
+if (require.main === module) {
+  seedDatabase().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
