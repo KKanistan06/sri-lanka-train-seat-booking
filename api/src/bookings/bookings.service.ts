@@ -19,6 +19,8 @@ const PG_EXCLUSION_VIOLATION = '23P01';
 const PG_UNIQUE_VIOLATION = '23505';
 const PG_FOREIGN_KEY_VIOLATION = '23503';
 const PG_CHECK_VIOLATION = '23514';
+const PG_SERIALIZATION_FAILURE = '40001';
+const PG_DEADLOCK_DETECTED = '40P01';
 
 export interface BookingRecord {
   id: string;
@@ -178,7 +180,12 @@ export class BookingsService {
       return this.getReservationByIdOrThrow(reservationId);
     } catch (error: any) {
       if (!committed) await client.query('ROLLBACK');
-      if (error?.code === PG_EXCLUSION_VIOLATION || error?.code === PG_UNIQUE_VIOLATION) {
+      if (
+        error?.code === PG_EXCLUSION_VIOLATION ||
+        error?.code === PG_UNIQUE_VIOLATION ||
+        error?.code === PG_SERIALIZATION_FAILURE ||
+        error?.code === PG_DEADLOCK_DETECTED
+      ) {
         const existingId = await this.findReservationByIdempotency(
           passenger.id,
           input.idempotencyKey,
@@ -190,6 +197,14 @@ export class BookingsService {
         if (error?.code === PG_EXCLUSION_VIOLATION) {
           throw new ConflictException(
             'One or more selected seats are no longer available. No seats were booked; refresh availability and select again.',
+          );
+        }
+        if (
+          error?.code === PG_SERIALIZATION_FAILURE ||
+          error?.code === PG_DEADLOCK_DETECTED
+        ) {
+          throw new ConflictException(
+            'The reservation conflicted with another concurrent booking. No seats were booked; refresh availability and try again.',
           );
         }
         throw new ConflictException('Duplicate reservation request');
