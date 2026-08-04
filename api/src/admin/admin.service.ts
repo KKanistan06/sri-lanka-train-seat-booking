@@ -5,6 +5,7 @@ import { TicketService } from '../tickets/ticket.service';
 
 export interface OccupancyRow {
   coachNumber: string;
+  travelClass: 'first' | 'second' | 'third';
   seatNumber: string;
   bookingId: string | null;
   originIdx: number | null;
@@ -102,10 +103,11 @@ export class AdminService {
       `
       SELECT
         c.coach_number,
+        c.travel_class,
         s.seat_number,
         b.id AS booking_id,
-        lower(b.leg) AS origin_idx,
-        upper(b.leg) AS destination_idx,
+        COALESCE(b.origin_sequence_index, lower(b.leg)) AS origin_idx,
+        COALESCE(b.destination_sequence_index, upper(b.leg)) AS destination_idx,
         b.fare
       FROM seats s
       JOIN coaches c ON c.id = s.coach_id
@@ -119,6 +121,7 @@ export class AdminService {
 
     return rows.map((r: any) => ({
       coachNumber: r.coach_number,
+      travelClass: r.travel_class,
       seatNumber: r.seat_number,
       bookingId: r.booking_id,
       originIdx: r.origin_idx,

@@ -12,8 +12,8 @@ describe('AdminService occupancy', () => {
             travel_class: 'first',
             seat_number: '1',
             booking_id: '11111111-1111-4111-8111-111111111111',
-            origin_idx: 0,
-            destination_idx: 3,
+            origin_idx: 3,
+            destination_idx: 0,
             fare: '300.00',
           },
           {
@@ -35,8 +35,8 @@ describe('AdminService occupancy', () => {
         travelClass: 'first',
         seatNumber: '1',
         bookingId: '11111111-1111-4111-8111-111111111111',
-        originIdx: 0,
-        destinationIdx: 3,
+        originIdx: 3,
+        destinationIdx: 0,
         fare: '300.00',
       },
       {
@@ -49,6 +49,11 @@ describe('AdminService occupancy', () => {
         fare: null,
       },
     ]);
+    expect(query).toHaveBeenNthCalledWith(
+      2,
+      expect.stringContaining('COALESCE(b.origin_sequence_index, lower(b.leg))'),
+      ['33333333-3333-4333-8333-333333333333', 4],
+    );
   });
 });
 

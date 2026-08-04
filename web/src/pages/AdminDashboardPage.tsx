@@ -1,4 +1,4 @@
-import { FormEvent, useMemo, useState } from 'react';
+import { FormEvent, useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as api from '../api/booking';
 import { ApiError } from '../api/client';
@@ -27,6 +27,7 @@ export function AdminDashboardPage() {
   const queryClient = useQueryClient();
   const [routeId, setRouteId] = useState<number | ''>('');
   const [tripId, setTripId] = useState('');
+  const [selectedSegmentKey, setSelectedSegmentKey] = useState('');
   const [departureDate, setDepartureDate] = useState('');
   const [arrivalDate, setArrivalDate] = useState('');
   const [trainName, setTrainName] = useState('');
@@ -46,6 +47,11 @@ export function AdminDashboardPage() {
   const tripsQuery = useQuery({
     queryKey: ['trips', routeId],
     queryFn: () => api.listTrips(routeId as number),
+    enabled: routeId !== '',
+  });
+  const stationsQuery = useQuery({
+    queryKey: ['route-stations', routeId],
+    queryFn: () => api.listStations(routeId as number),
     enabled: routeId !== '',
   });
   const revenueQuery = useQuery({
@@ -140,23 +146,175 @@ export function AdminDashboardPage() {
       }),
   });
 
-  const occupancyByCoach = useMemo(() => {
-    const result = new Map<string, { seats: Set<string>; occupied: Set<string> }>();
-    for (const row of occupancyQuery.data ?? []) {
-      const current = result.get(row.coachNumber) ?? {
-        seats: new Set<string>(),
-        occupied: new Set<string>(),
+  const selectedTrip = useMemo(
+    () => tripsQuery.data?.find((trip) => trip.id === tripId) ?? null,
+    [tripId, tripsQuery.data],
+  );
+
+  const occupancyVisual = useMemo(() => {
+    const rows = occupancyQuery.data ?? [];
+    const routeStations = stationsQuery.data ?? [];
+    if (!selectedTrip || rows.length === 0 || routeStations.length < 2) return null;
+
+    const stationsInServiceOrder =
+      routeStations[0]?.name === selectedTrip.serviceFrom
+        ? routeStations
+        : routeStations[routeStations.length - 1]?.name === selectedTrip.serviceFrom
+          ? [...routeStations].reverse()
+          : routeStations;
+    const stationBySequence = new Map(
+      routeStations.map((station) => [station.sequenceIndex, station]),
+    );
+    const serviceOrder = new Map(
+      stationsInServiceOrder.map((station, index) => [station.sequenceIndex, index]),
+    );
+
+    const seats = new Map<
+      string,
+      {
+        coachNumber: string;
+        travelClass: 'first' | 'second' | 'third';
+        seatNumber: string;
+        bookings: api.OccupancyRow[];
+      }
+    >();
+    for (const row of rows) {
+      const key = `${row.coachNumber}:${row.seatNumber}`;
+      const seat = seats.get(key) ?? {
+        coachNumber: row.coachNumber,
+        travelClass: row.travelClass,
+        seatNumber: row.seatNumber,
+        bookings: [],
       };
-      current.seats.add(row.seatNumber);
-      if (row.bookingId) current.occupied.add(row.seatNumber);
-      result.set(row.coachNumber, current);
+      if (row.bookingId) seat.bookings.push(row);
+      seats.set(key, seat);
     }
-    return Array.from(result.entries()).map(([coachNumber, values]) => ({
-      coachNumber,
-      totalSeats: values.seats.size,
-      occupiedSeats: values.occupied.size,
-    }));
-  }, [occupancyQuery.data]);
+
+    const bookedJourneyGroups = new Map<
+      string,
+      {
+        key: string;
+        from: string;
+        to: string;
+        originIdx: number;
+        destinationIdx: number;
+        occupiedSeatKeys: Set<string>;
+        bookingIds: Set<string>;
+      }
+    >();
+
+    for (const [seatKey, seat] of seats) {
+      for (const booking of seat.bookings) {
+        if (
+          !booking.bookingId ||
+          booking.originIdx === null ||
+          booking.destinationIdx === null
+        ) {
+          continue;
+        }
+        const origin = stationBySequence.get(booking.originIdx);
+        const destination = stationBySequence.get(booking.destinationIdx);
+        if (!origin || !destination) continue;
+
+        const key = `${booking.originIdx}-${booking.destinationIdx}`;
+        const group = bookedJourneyGroups.get(key) ?? {
+          key,
+          from: origin.name,
+          to: destination.name,
+          originIdx: booking.originIdx,
+          destinationIdx: booking.destinationIdx,
+          occupiedSeatKeys: new Set<string>(),
+          bookingIds: new Set<string>(),
+        };
+        group.occupiedSeatKeys.add(seatKey);
+        group.bookingIds.add(booking.bookingId);
+        bookedJourneyGroups.set(key, group);
+      }
+    }
+
+    const segments = Array.from(bookedJourneyGroups.values())
+      .map((group) => ({
+        key: group.key,
+        from: group.from,
+        to: group.to,
+        originIdx: group.originIdx,
+        destinationIdx: group.destinationIdx,
+        occupiedSeats: group.occupiedSeatKeys.size,
+        bookingCount: group.bookingIds.size,
+        capacity: seats.size,
+        occupancyPercent:
+          seats.size === 0 ? 0 : (group.occupiedSeatKeys.size / seats.size) * 100,
+      }))
+      .sort((left, right) => {
+        const leftOriginOrder = serviceOrder.get(left.originIdx) ?? Number.MAX_SAFE_INTEGER;
+        const rightOriginOrder = serviceOrder.get(right.originIdx) ?? Number.MAX_SAFE_INTEGER;
+        if (leftOriginOrder !== rightOriginOrder) return leftOriginOrder - rightOriginOrder;
+        const leftDestinationOrder =
+          serviceOrder.get(left.destinationIdx) ?? Number.MAX_SAFE_INTEGER;
+        const rightDestinationOrder =
+          serviceOrder.get(right.destinationIdx) ?? Number.MAX_SAFE_INTEGER;
+        return leftDestinationOrder - rightDestinationOrder;
+      });
+
+    const coaches = new Map<
+      string,
+      {
+        coachNumber: string;
+        travelClass: 'first' | 'second' | 'third';
+        seats: Array<{
+          seatNumber: string;
+          bookings: api.OccupancyRow[];
+        }>;
+      }
+    >();
+    for (const seat of seats.values()) {
+      const coach = coaches.get(seat.coachNumber) ?? {
+        coachNumber: seat.coachNumber,
+        travelClass: seat.travelClass,
+        seats: [],
+      };
+      coach.seats.push({ seatNumber: seat.seatNumber, bookings: seat.bookings });
+      coaches.set(seat.coachNumber, coach);
+    }
+    const sortedCoaches = Array.from(coaches.values())
+      .map((coach) => ({
+        ...coach,
+        seats: coach.seats.sort(
+          (left, right) => Number(left.seatNumber) - Number(right.seatNumber),
+        ),
+      }))
+      .sort((left, right) => left.coachNumber.localeCompare(right.coachNumber));
+
+    const tripBookedSeats = Array.from(seats.values()).filter(
+      (seat) => seat.bookings.length > 0,
+    ).length;
+    const activeBookingCount = new Set(
+      rows.flatMap((row) => (row.bookingId ? [row.bookingId] : [])),
+    ).size;
+    const peakSegment = segments.reduce<(typeof segments)[number] | null>(
+      (peak, segment) =>
+        peak === null || segment.occupancyPercent > peak.occupancyPercent ? segment : peak,
+      null,
+    );
+
+    return {
+      capacity: seats.size,
+      tripBookedSeats,
+      activeBookingCount,
+      peakSegment,
+      segments,
+      coaches: sortedCoaches,
+    };
+  }, [occupancyQuery.data, selectedTrip, stationsQuery.data]);
+
+  useEffect(() => {
+    setSelectedSegmentKey(occupancyVisual?.segments[0]?.key ?? '');
+  }, [tripId, occupancyVisual?.segments]);
+
+  const selectedSegment =
+    occupancyVisual?.segments.find((segment) => segment.key === selectedSegmentKey) ??
+    occupancyVisual?.segments[0] ??
+    null;
 
   const totalRevenue = Number(revenueQuery.data?.totalRevenue ?? 0);
   const today = localDateToday();
@@ -176,6 +334,11 @@ export function AdminDashboardPage() {
     ticketVerificationMutation.reset();
     setTicketValue('');
     setTicketFeedback(null);
+  };
+
+  const closeOccupancyView = () => {
+    setTripId('');
+    setSelectedSegmentKey('');
   };
 
   return (
@@ -412,30 +575,181 @@ export function AdminDashboardPage() {
 
         {tripId === '' ? (
           <p className="text-sm text-slate-500">Select a trip to view reserved-seat occupancy.</p>
-        ) : occupancyQuery.isLoading ? (
+        ) : occupancyQuery.isLoading || stationsQuery.isLoading ? (
           <p className="text-sm text-slate-500">Loading occupancy…</p>
-        ) : occupancyQuery.isError ? (
-          <p className="text-sm text-red-600">Unable to load occupancy.</p>
+        ) : occupancyQuery.isError || stationsQuery.isError ? (
+          <Notice tone="error" title="Unable to load occupancy">
+            The reserved-seat occupancy information could not be loaded.
+          </Notice>
+        ) : !occupancyVisual ? (
+          <p className="text-sm text-slate-500">No reserved-seat configuration is available for this trip.</p>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[420px] text-sm">
-              <thead>
-                <tr className="text-left text-slate-500 border-b border-slate-200">
-                  <th className="py-2 pr-4">Coach</th>
-                  <th className="py-2 pr-4">Seats with bookings</th>
-                  <th className="py-2">Configured seats</th>
-                </tr>
-              </thead>
-              <tbody>
-                {occupancyByCoach.map((row) => (
-                  <tr key={row.coachNumber} className="border-b border-slate-100">
-                    <td className="py-2 pr-4">{row.coachNumber}</td>
-                    <td className="py-2 pr-4">{row.occupiedSeats}</td>
-                    <td className="py-2">{row.totalSeats}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div className="space-y-5">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+              <div>
+                <h3 className="font-medium text-slate-800">Reserved-seat occupancy</h3>
+                <p className="mt-1 text-sm text-slate-500">
+                  {selectedTrip?.trainName} · {selectedTrip?.serviceFrom} → {selectedTrip?.serviceTo}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closeOccupancyView}
+                className="self-start rounded-md border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Close occupancy view
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                <p className="text-xs text-slate-500">Reserved capacity</p>
+                <p className="mt-1 text-xl font-semibold text-slate-800">{occupancyVisual.capacity}</p>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                <p className="text-xs text-slate-500">Seats sold on trip</p>
+                <p className="mt-1 text-xl font-semibold text-slate-800">{occupancyVisual.tripBookedSeats}</p>
+                <p className="text-xs text-slate-500">{occupancyVisual.activeBookingCount} active ticket(s)</p>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                <p className="text-xs text-slate-500">Selected booked journey</p>
+                <p className="mt-1 text-xl font-semibold text-slate-800">
+                  {selectedSegment?.occupancyPercent.toFixed(0) ?? '0'}%
+                </p>
+                <p className="text-xs text-slate-500">
+                  {selectedSegment
+                    ? `${selectedSegment.occupiedSeats} booked · ${selectedSegment.capacity - selectedSegment.occupiedSeats} other seats`
+                    : 'No active reserved-seat bookings'}
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                <p className="text-xs text-slate-500">Busiest booked journey</p>
+                <p className="mt-1 text-xl font-semibold text-slate-800">
+                  {occupancyVisual.peakSegment?.occupancyPercent.toFixed(0) ?? '0'}%
+                </p>
+                <p
+                  className="truncate text-xs text-slate-500"
+                  title={occupancyVisual.peakSegment
+                    ? `${occupancyVisual.peakSegment.from} to ${occupancyVisual.peakSegment.to}`
+                    : undefined}
+                >
+                  {occupancyVisual.peakSegment
+                    ? `${occupancyVisual.peakSegment.from} → ${occupancyVisual.peakSegment.to}`
+                    : 'No booked journey'}
+                </p>
+              </div>
+            </div>
+
+            {!selectedSegment ? (
+              <Notice tone="info" title="No reserved-seat bookings">
+                This train has no active reserved-seat bookings, so there are no booked station pairs to display.
+              </Notice>
+            ) : (
+              <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(280px,0.8fr)_minmax(0,1.5fr)]">
+                <div className="rounded-lg border border-slate-200 p-4">
+                  <h4 className="text-sm font-medium text-slate-800">Booked station pairs</h4>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Only actual passenger origin-to-destination bookings are shown. Intermediate station legs are omitted.
+                  </p>
+                  <div className="mt-3 max-h-[430px] space-y-2 overflow-y-auto pr-1">
+                    {occupancyVisual.segments.map((segment) => {
+                      const active = segment.key === selectedSegment.key;
+                      const barClass =
+                        segment.occupancyPercent >= 80
+                          ? 'bg-red-500'
+                          : segment.occupancyPercent >= 50
+                            ? 'bg-amber-500'
+                            : 'bg-emerald-500';
+                      return (
+                        <button
+                          type="button"
+                          key={segment.key}
+                          onClick={() => setSelectedSegmentKey(segment.key)}
+                          className={`w-full rounded-md border p-3 text-left transition ${
+                            active
+                              ? 'border-rail-500 bg-rail-50 ring-1 ring-rail-200'
+                              : 'border-slate-200 hover:border-slate-300 hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-3 text-xs">
+                            <span className="font-medium text-slate-700">{segment.from} → {segment.to}</span>
+                            <span className="whitespace-nowrap font-semibold text-slate-700">
+                              {segment.occupancyPercent.toFixed(0)}%
+                            </span>
+                          </div>
+                          <div className="mt-2 h-2 overflow-hidden rounded-full bg-slate-100">
+                            <div
+                              className={`h-full rounded-full ${barClass}`}
+                              style={{ width: `${segment.occupancyPercent}%` }}
+                            />
+                          </div>
+                          <p className="mt-1 text-xs text-slate-500">
+                            {segment.occupiedSeats} seat(s) · {segment.bookingCount} active ticket(s)
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-4 rounded-lg border border-slate-200 p-4">
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                    <div>
+                      <h4 className="text-sm font-medium text-slate-800">Seat map</h4>
+                      <p className="mt-1 text-sm text-slate-600">{selectedSegment.from} → {selectedSegment.to}</p>
+                    </div>
+                    <div className="flex flex-wrap gap-3 text-xs text-slate-600">
+                      <span className="inline-flex items-center gap-1.5"><span className="h-3 w-3 rounded border border-emerald-300 bg-emerald-100" />Not booked for this journey</span>
+                      <span className="inline-flex items-center gap-1.5"><span className="h-3 w-3 rounded border border-red-300 bg-red-100" />Booked for this journey</span>
+                      <span className="inline-flex items-center gap-1.5"><span className="h-3 w-3 rounded border border-amber-300 bg-amber-100" />Booked for another journey</span>
+                    </div>
+                  </div>
+
+                  <div className="space-y-4">
+                    {occupancyVisual.coaches.map((coach) => (
+                      <div key={coach.coachNumber} className="rounded-md border border-slate-200 bg-slate-50 p-3">
+                        <div className="mb-3 flex items-center justify-between gap-3">
+                          <p className="font-medium text-slate-800">Coach {coach.coachNumber}</p>
+                          <span className="rounded-full bg-white px-2 py-1 text-xs capitalize text-slate-600 ring-1 ring-slate-200">
+                            {coach.travelClass} class
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-6 gap-2 sm:grid-cols-8">
+                          {coach.seats.map((seat) => {
+                            const occupiedHere = seat.bookings.some(
+                              (booking) =>
+                                booking.originIdx === selectedSegment.originIdx &&
+                                booking.destinationIdx === selectedSegment.destinationIdx,
+                            );
+                            const bookedElsewhere = !occupiedHere && seat.bookings.length > 0;
+                            const statusClass = occupiedHere
+                              ? 'border-red-300 bg-red-100 text-red-800'
+                              : bookedElsewhere
+                                ? 'border-amber-300 bg-amber-100 text-amber-800'
+                                : 'border-emerald-300 bg-emerald-100 text-emerald-800';
+                            const statusText = occupiedHere
+                              ? 'Booked for selected station pair'
+                              : bookedElsewhere
+                                ? 'Booked for another station pair'
+                                : 'Not booked on this trip';
+                            return (
+                              <div
+                                key={seat.seatNumber}
+                                title={`${coach.coachNumber}-${seat.seatNumber}: ${statusText}`}
+                                className={`flex aspect-square min-h-9 items-center justify-center rounded-md border text-xs font-semibold ${statusClass}`}
+                                aria-label={`Seat ${coach.coachNumber}-${seat.seatNumber}: ${statusText}`}
+                              >
+                                {seat.seatNumber}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </section>

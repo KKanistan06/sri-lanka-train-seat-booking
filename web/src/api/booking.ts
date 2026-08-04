@@ -137,6 +137,7 @@ export interface Booking {
 
 export interface OccupancyRow {
   coachNumber: string;
+  travelClass: 'first' | 'second' | 'third';
   seatNumber: string;
   bookingId: string | null;
   originIdx: number | null;
