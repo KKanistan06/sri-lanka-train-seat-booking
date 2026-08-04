@@ -1,5 +1,58 @@
 import { AdminService } from '../src/admin/admin.service';
 
+describe('AdminService occupancy', () => {
+  it('returns reserved seats with class and every confirmed segment booking', async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce({ rows: [{ route_id: 4 }] })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            coach_number: 'R1',
+            travel_class: 'first',
+            seat_number: '1',
+            booking_id: '11111111-1111-4111-8111-111111111111',
+            origin_idx: 0,
+            destination_idx: 3,
+            fare: '300.00',
+          },
+          {
+            coach_number: 'R1',
+            travel_class: 'first',
+            seat_number: '2',
+            booking_id: null,
+            origin_idx: null,
+            destination_idx: null,
+            fare: null,
+          },
+        ],
+      });
+    const service = new AdminService({ query } as any, {} as any);
+
+    await expect(service.getOccupancy('33333333-3333-4333-8333-333333333333')).resolves.toEqual([
+      {
+        coachNumber: 'R1',
+        travelClass: 'first',
+        seatNumber: '1',
+        bookingId: '11111111-1111-4111-8111-111111111111',
+        originIdx: 0,
+        destinationIdx: 3,
+        fare: '300.00',
+      },
+      {
+        coachNumber: 'R1',
+        travelClass: 'first',
+        seatNumber: '2',
+        bookingId: null,
+        originIdx: null,
+        destinationIdx: null,
+        fare: null,
+      },
+    ]);
+  });
+});
+
+
 describe('AdminService train-wise revenue', () => {
   it('returns bounded server-side pagination with train direction and totals', async () => {
     const query = jest

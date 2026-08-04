@@ -24,6 +24,20 @@ const ROUTES_WITH_PUBLISHED_SERVICES = [
   'TALAIMANNAR',
 ];
 
+const DEFAULT_REFERENCE_SERVICE_PAIRS = [
+  ['MAIN', '1005'],
+  ['NORTHERN', '4077'],
+  ['NORTHERN', '4078'],
+  ['BATTICALOA', '6011'],
+  ['TRINCOMALEE', '7083'],
+  ['COAST', '8005'],
+  ['KV', '9255'],
+  ['TALAIMANNAR', '5003'],
+  ['PUTTALAM', '425'],
+  ['PUTTALAM', '808'],
+] as const;
+
+
 describe('Nationwide reference seed', () => {
   let pool: Pool;
 
@@ -62,11 +76,59 @@ describe('Nationwide reference seed', () => {
       expect(row.is_reference_data).toBe(true);
       expect(row.station_count).toBeGreaterThanOrEqual(2);
       if (ROUTES_WITH_PUBLISHED_SERVICES.includes(row.code)) {
-        expect(row.future_trip_count).toBeGreaterThanOrEqual(2);
+        expect(row.future_trip_count).toBeGreaterThanOrEqual(1);
       } else {
         expect(row.future_trip_count).toBe(0);
       }
     }
+  });
+
+  it('keeps exactly ten default future service entries without deleting protected booked schedules', async () => {
+    const valuesSql = DEFAULT_REFERENCE_SERVICE_PAIRS
+      .map((_, index) => `($${index * 2 + 1}::text, $${index * 2 + 2}::text)`)
+      .join(', ');
+    const values = DEFAULT_REFERENCE_SERVICE_PAIRS.flat();
+
+    const { rows } = await pool.query<{
+      default_service_count: number;
+      unbooked_extra_count: number;
+    }>(`
+      WITH expected(route_code, service_code) AS (
+        VALUES ${valuesSql}
+      )
+      SELECT
+        (
+          SELECT COUNT(*)::int
+          FROM expected e
+          WHERE EXISTS (
+            SELECT 1
+            FROM trips t
+            JOIN routes r ON r.id = t.route_id
+            WHERE r.code = e.route_code
+              AND t.service_code = e.service_code
+              AND r.is_reference_data = true
+              AND t.status = 'scheduled'
+              AND t.departure_date >= CURRENT_DATE
+          )
+        ) AS default_service_count,
+        (
+          SELECT COUNT(*)::int
+          FROM trips t
+          JOIN routes r ON r.id = t.route_id
+          LEFT JOIN expected e
+            ON e.route_code = r.code AND e.service_code = t.service_code
+          WHERE r.is_reference_data = true
+            AND t.status = 'scheduled'
+            AND t.departure_date >= CURRENT_DATE
+            AND e.route_code IS NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM bookings b WHERE b.trip_id = t.id
+            )
+        ) AS unbooked_extra_count
+    `, values);
+
+    expect(rows[0].default_service_count).toBe(10);
+    expect(rows[0].unbooked_extra_count).toBe(0);
   });
 
   it('stores named directional schedules with the departure from the starting point', async () => {
