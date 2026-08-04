@@ -3,14 +3,12 @@ import { Link, useLocation } from 'wouter';
 import { resendVerification } from '../api/auth';
 import { ApiError } from '../api/client';
 import { useAuth } from '../hooks/useAuth';
+import { Notice } from '../components/Feedback';
 
 const fieldClass = 'w-full min-w-0 border border-slate-300 rounded-md px-3 py-2 text-sm';
 
-function acceptedMessage(email: string, mode: 'capture' | 'smtp'): string {
-  if (mode === 'capture') {
-    return 'The local SMTP inbox accepted the code. Open http://localhost:8025 to read it.';
-  }
-  return `Your SMTP provider accepted the verification email for ${email}. Check the inbox and spam folder.`;
+function acceptedMessage(email: string): string {
+  return `A verification code was sent for ${email}. Check your configured email inbox.`;
 }
 
 export function RegisterPage() {
@@ -41,7 +39,7 @@ export function RegisterPage() {
       });
       setEmail(pending.email);
       setVerificationPending(true);
-      setMessage(acceptedMessage(pending.email, pending.delivery.mode));
+      setMessage(acceptedMessage(pending.email));
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Unable to start registration');
     } finally {
@@ -140,7 +138,11 @@ export function RegisterPage() {
             />
             <p className="text-xs text-slate-400 mt-1">Use 12 to 72 characters.</p>
           </div>
-          {error && <p className="text-sm text-red-600">{error}</p>}
+          {error && (
+            <Notice tone="error" title="Registration could not continue" onDismiss={() => setError(null)}>
+              {error}
+            </Notice>
+          )}
           <button
             type="submit"
             disabled={submitting}
@@ -151,7 +153,11 @@ export function RegisterPage() {
         </form>
       ) : (
         <form onSubmit={completeRegistration} className="space-y-4">
-          {message && <p className="text-sm text-slate-600">{message}</p>}
+          {message && (
+            <Notice tone="success" title="Verification code sent" onDismiss={() => setMessage(null)}>
+              {message}
+            </Notice>
+          )}
           <div>
             <label htmlFor="otp" className="block text-sm text-slate-600 mb-1">
               Verification code
@@ -168,7 +174,11 @@ export function RegisterPage() {
               className={fieldClass}
             />
           </div>
-          {error && <p className="text-sm text-red-600">{error}</p>}
+          {error && (
+            <Notice tone="error" title="Verification failed" onDismiss={() => setError(null)}>
+              {error}
+            </Notice>
+          )}
           <button
             type="submit"
             disabled={submitting || otp.length !== 6}
@@ -185,7 +195,7 @@ export function RegisterPage() {
               setSubmitting(true);
               try {
                 const pending = await resendVerification(email);
-                setMessage(acceptedMessage(email, pending.delivery.mode));
+                setMessage(acceptedMessage(email));
               } catch (err) {
                 setError(err instanceof ApiError ? err.message : 'Unable to resend code');
               } finally {

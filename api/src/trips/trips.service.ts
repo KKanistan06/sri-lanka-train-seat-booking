@@ -116,16 +116,29 @@ export class TripsService {
   async createTrip(input: {
     routeId: number;
     departureDate: string;
+    arrivalDate: string;
     trainName: string;
     serviceCode?: string;
     departureTime: string;
     arrivalTime: string;
     direction: 'forward' | 'reverse';
   }) {
-    const today = new Date().toISOString().slice(0, 10);
-    if (input.departureDate < today) {
-      throw new BadRequestException('departureDate cannot be in the past');
+    const start = new Date(`${input.departureDate}T${input.departureTime}:00+05:30`);
+    const end = new Date(`${input.arrivalDate}T${input.arrivalTime}:00+05:30`);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+      throw new BadRequestException('Departure and arrival must use valid dates and times');
     }
+    if (start.getTime() <= Date.now()) {
+      throw new BadRequestException('Departure must be in the future');
+    }
+    if (end.getTime() <= start.getTime()) {
+      throw new BadRequestException('Arrival must be after departure');
+    }
+    const durationMs = end.getTime() - start.getTime();
+    if (durationMs > 48 * 60 * 60_000) {
+      throw new BadRequestException('Journey duration cannot exceed 48 hours');
+    }
+
     const [route] = await this.db
       .select({ id: routes.id })
       .from(routes)
@@ -143,13 +156,6 @@ export class TripsService {
       input.direction === 'reverse' ? [...stationResult.rows].reverse() : stationResult.rows;
     const trainName = input.trainName.trim();
     const serviceCode = input.serviceCode?.trim() || `ADMIN-${randomUUID()}`;
-    const start = new Date(`${input.departureDate}T${input.departureTime}:00+05:30`);
-    const end = new Date(`${input.departureDate}T${input.arrivalTime}:00+05:30`);
-    if (end.getTime() <= start.getTime()) end.setUTCDate(end.getUTCDate() + 1);
-    const durationMs = end.getTime() - start.getTime();
-    if (durationMs >= 24 * 60 * 60_000) {
-      throw new BadRequestException('arrivalTime must be within 24 hours of departureTime');
-    }
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -594,7 +600,7 @@ export class TripsService {
          ON origin_stop.trip_id = t.id AND origin_stop.station_id = origin_station.id
        JOIN trip_stop_times destination_stop
          ON destination_stop.trip_id = t.id AND destination_stop.station_id = destination_station.id
-       WHERE t.departure_date = $1
+       WHERE (origin_stop.scheduled_departure AT TIME ZONE 'Asia/Colombo')::date = $1::date
          AND t.status = 'scheduled'
          AND origin_stop.stop_order < destination_stop.stop_order
          AND origin_stop.scheduled_departure > now()

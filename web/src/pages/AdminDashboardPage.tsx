@@ -2,9 +2,18 @@ import { FormEvent, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as api from '../api/booking';
 import { ApiError } from '../api/client';
+import { ConfirmationDialog, Notice, NoticeTone } from '../components/Feedback';
 
 const fieldClass =
   'block w-full min-w-0 border border-slate-300 rounded-md px-3 py-2 text-sm bg-white disabled:bg-slate-100';
+
+type FeedbackState = { tone: NoticeTone; title: string; message?: string };
+
+function localDateToday() {
+  const now = new Date();
+  const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000);
+  return local.toISOString().slice(0, 10);
+}
 
 function formatScheduleDateTime(value: string) {
   return new Intl.DateTimeFormat('en-LK', {
@@ -19,15 +28,17 @@ export function AdminDashboardPage() {
   const [routeId, setRouteId] = useState<number | ''>('');
   const [tripId, setTripId] = useState('');
   const [departureDate, setDepartureDate] = useState('');
+  const [arrivalDate, setArrivalDate] = useState('');
   const [trainName, setTrainName] = useState('');
   const [departureTime, setDepartureTime] = useState('08:00');
   const [arrivalTime, setArrivalTime] = useState('12:00');
   const [direction, setDirection] = useState<'forward' | 'reverse'>('forward');
-  const [scheduleMessage, setScheduleMessage] = useState<string | null>(null);
+  const [scheduleFeedback, setScheduleFeedback] = useState<FeedbackState | null>(null);
+  const [tripPendingCancellation, setTripPendingCancellation] = useState<api.Trip | null>(null);
   const [revenuePage, setRevenuePage] = useState(1);
   const [revenuePageSize, setRevenuePageSize] = useState(10);
   const [ticketValue, setTicketValue] = useState('');
-  const [ticketMessage, setTicketMessage] = useState<string | null>(null);
+  const [ticketFeedback, setTicketFeedback] = useState<FeedbackState | null>(null);
 
   const routesQuery = useQuery({ queryKey: ['routes'], queryFn: api.listRoutes });
   const summaryQuery = useQuery({ queryKey: ['admin-summary'], queryFn: api.getAdminSummary });
@@ -58,14 +69,20 @@ export function AdminDashboardPage() {
       api.createTrip({
         routeId: routeId as number,
         departureDate,
+        arrivalDate,
         trainName,
         departureTime,
         arrivalTime,
         direction,
       }),
-    onSuccess: async () => {
-      setScheduleMessage('Trip created.');
+    onSuccess: async (trip) => {
+      setScheduleFeedback({
+        tone: 'success',
+        title: 'Train scheduled successfully',
+        message: `${trip.trainName} will depart ${formatScheduleDateTime(trip.departureAt)} and arrive ${formatScheduleDateTime(trip.arrivalAt)}.`,
+      });
       setDepartureDate('');
+      setArrivalDate('');
       setTrainName('');
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['trips', routeId] }),
@@ -75,16 +92,23 @@ export function AdminDashboardPage() {
       ]);
     },
     onError: (error) => {
-      setScheduleMessage(error instanceof ApiError ? error.message : 'Unable to create trip.');
+      setScheduleFeedback({
+        tone: 'error',
+        title: 'Unable to schedule train',
+        message: error instanceof ApiError ? error.message : 'The train schedule could not be created.',
+      });
     },
   });
 
   const cancelTripMutation = useMutation({
     mutationFn: (selectedTripId: string) => api.cancelTrip(selectedTripId),
     onSuccess: async (result) => {
-      setScheduleMessage(
-        `Trip cancelled. ${result.cancelledBookings} reserved seat ticket(s) were cancelled, ${result.partiallyCancelledReservations} reservation(s) kept another journey active, and ${result.cancellationEmailsQueued} passenger email(s) were queued.`,
-      );
+      setTripPendingCancellation(null);
+      setScheduleFeedback({
+        tone: 'success',
+        title: 'Scheduled train cancelled',
+        message: `${result.cancelledBookings} reserved-seat ticket(s) were cancelled. Notification emails are being sent to ${result.cancellationEmailsQueued} affected passenger(s). Separate return schedules remain active.`,
+      });
       if (tripId === result.id) setTripId('');
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['trips', routeId] }),
@@ -96,15 +120,24 @@ export function AdminDashboardPage() {
       ]);
     },
     onError: (error) => {
-      setScheduleMessage(error instanceof ApiError ? error.message : 'Unable to cancel trip.');
+      setTripPendingCancellation(null);
+      setScheduleFeedback({
+        tone: 'error',
+        title: 'Unable to cancel scheduled train',
+        message: error instanceof ApiError ? error.message : 'The scheduled train could not be cancelled.',
+      });
     },
   });
 
   const ticketVerificationMutation = useMutation({
     mutationFn: () => api.verifyTicket(ticketValue),
-    onSuccess: () => setTicketMessage(null),
+    onSuccess: () => setTicketFeedback(null),
     onError: (error) =>
-      setTicketMessage(error instanceof ApiError ? error.message : 'Unable to verify ticket.'),
+      setTicketFeedback({
+        tone: 'error',
+        title: 'Ticket verification failed',
+        message: error instanceof ApiError ? error.message : 'The ticket could not be verified.',
+      }),
   });
 
   const occupancyByCoach = useMemo(() => {
@@ -126,21 +159,23 @@ export function AdminDashboardPage() {
   }, [occupancyQuery.data]);
 
   const totalRevenue = Number(revenueQuery.data?.totalRevenue ?? 0);
-  const today = new Date().toISOString().slice(0, 10);
+  const today = localDateToday();
 
   const submitTrip = (event: FormEvent) => {
     event.preventDefault();
-    setScheduleMessage(null);
-    if (routeId !== '' && departureDate) createTripMutation.mutate();
+    setScheduleFeedback(null);
+    if (routeId !== '' && departureDate && arrivalDate) createTripMutation.mutate();
   };
 
   const requestTripCancellation = (trip: api.Trip) => {
-    const confirmed = window.confirm(
-      `Cancel only ${trip.trainName} from ${trip.serviceFrom} to ${trip.serviceTo} on ${formatScheduleDateTime(trip.departureAt)}?\n\nOnly reserved-seat tickets on this scheduled train will be cancelled and emailed. A separately scheduled return train remains active. This action cannot be undone.`,
-    );
-    if (!confirmed) return;
-    setScheduleMessage(null);
-    cancelTripMutation.mutate(trip.id);
+    setScheduleFeedback(null);
+    setTripPendingCancellation(trip);
+  };
+
+  const closeTicketVerification = () => {
+    ticketVerificationMutation.reset();
+    setTicketValue('');
+    setTicketFeedback(null);
   };
 
   return (
@@ -187,7 +222,7 @@ export function AdminDashboardPage() {
                 setRouteId(event.target.value === '' ? '' : Number(event.target.value));
                 setTripId('');
                 setRevenuePage(1);
-                setScheduleMessage(null);
+                setScheduleFeedback(null);
               }}
               className={fieldClass}
             >
@@ -234,9 +269,34 @@ export function AdminDashboardPage() {
                 min={today}
                 required
                 value={departureDate}
-                onChange={(event) => setDepartureDate(event.target.value)}
+                onChange={(event) => {
+                  const nextDate = event.target.value;
+                  setDepartureDate(nextDate);
+                  setArrivalDate((current) => (!current || current < nextDate ? nextDate : current));
+                  setScheduleFeedback(null);
+                }}
                 className={fieldClass}
               />
+            </div>
+            <div className="min-w-0">
+              <label htmlFor="arrival-date" className="block text-sm text-slate-600 mb-2">
+                Arrival date
+              </label>
+              <input
+                id="arrival-date"
+                type="date"
+                min={departureDate || today}
+                required
+                value={arrivalDate}
+                onChange={(event) => {
+                  setArrivalDate(event.target.value);
+                  setScheduleFeedback(null);
+                }}
+                className={fieldClass}
+              />
+              <p className="mt-1 text-xs text-slate-500">
+                Select the following date when the train arrives after midnight.
+              </p>
             </div>
             <div className="min-w-0">
               <label htmlFor="train-name" className="block text-sm text-slate-600 mb-2">
@@ -268,13 +328,17 @@ export function AdminDashboardPage() {
           </div>
           <button
             type="submit"
-            disabled={routeId === '' || !departureDate || !trainName || createTripMutation.isPending}
+            disabled={routeId === '' || !departureDate || !arrivalDate || !trainName || createTripMutation.isPending}
             className="bg-rail-600 hover:bg-rail-500 disabled:opacity-50 text-white rounded-md px-4 py-2 text-sm font-medium"
           >
             {createTripMutation.isPending ? 'Creating…' : 'Create trip'}
           </button>
         </form>
-        {scheduleMessage && <p className="text-sm text-slate-600">{scheduleMessage}</p>}
+        {scheduleFeedback && (
+          <Notice tone={scheduleFeedback.tone} title={scheduleFeedback.title} onDismiss={() => setScheduleFeedback(null)}>
+            {scheduleFeedback.message}
+          </Notice>
+        )}
 
         {routeId !== '' && (
           <div className="space-y-3">
@@ -475,14 +539,19 @@ export function AdminDashboardPage() {
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            setTicketMessage(null);
+            setTicketFeedback(null);
+            ticketVerificationMutation.reset();
             if (ticketValue.trim()) ticketVerificationMutation.mutate();
           }}
           className="flex flex-col sm:flex-row gap-3"
         >
           <input
             value={ticketValue}
-            onChange={(event) => setTicketValue(event.target.value)}
+            onChange={(event) => {
+              setTicketValue(event.target.value);
+              ticketVerificationMutation.reset();
+              setTicketFeedback(null);
+            }}
             required
             placeholder="Scan signed QR or enter ticket UUID"
             className={`${fieldClass} flex-1 font-mono`}
@@ -495,16 +564,29 @@ export function AdminDashboardPage() {
             {ticketVerificationMutation.isPending ? 'Verifying…' : 'Verify ticket'}
           </button>
         </form>
-        {ticketMessage && <p className="text-sm text-red-600">{ticketMessage}</p>}
+        {ticketFeedback && (
+          <Notice tone={ticketFeedback.tone} title={ticketFeedback.title} onDismiss={() => setTicketFeedback(null)}>
+            {ticketFeedback.message}
+          </Notice>
+        )}
         {ticketVerificationMutation.data && (
           <div className="rounded-md border border-slate-200 p-4 text-sm space-y-2">
-            <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
               <p className="font-medium text-slate-800">Valid reserved-seat ticket</p>
-              <span className={ticketVerificationMutation.data.journey.bookingStatus === 'confirmed'
+              <div className="flex items-center gap-2">
+                <span className={ticketVerificationMutation.data.journey.bookingStatus === 'confirmed'
                 ? 'inline-flex self-start rounded-full bg-emerald-50 px-2 py-1 text-xs font-medium text-emerald-700'
                 : 'inline-flex self-start rounded-full bg-red-50 px-2 py-1 text-xs font-medium text-red-700'}>
-                {ticketVerificationMutation.data.journey.bookingStatus}
-              </span>
+                  {ticketVerificationMutation.data.journey.bookingStatus}
+                </span>
+                <button
+                  type="button"
+                  onClick={closeTicketVerification}
+                  className="rounded-md border border-slate-300 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Close
+                </button>
+              </div>
             </div>
             <p><strong>Passenger:</strong> {ticketVerificationMutation.data.passenger.name} · {ticketVerificationMutation.data.passenger.email}</p>
             <p><strong>Journey:</strong> {ticketVerificationMutation.data.journey.trainName} · {ticketVerificationMutation.data.journey.from} to {ticketVerificationMutation.data.journey.to}</p>
@@ -545,6 +627,36 @@ export function AdminDashboardPage() {
           </table>
         </div>
       </section>
+
+
+      <ConfirmationDialog
+        open={tripPendingCancellation !== null}
+        title="Cancel scheduled train?"
+        confirmLabel="Cancel scheduled train"
+        cancelLabel="Keep schedule"
+        destructive
+        busy={cancelTripMutation.isPending}
+        onCancel={() => {
+          if (!cancelTripMutation.isPending) setTripPendingCancellation(null);
+        }}
+        onConfirm={() => {
+          if (tripPendingCancellation) cancelTripMutation.mutate(tripPendingCancellation.id);
+        }}
+      >
+        {tripPendingCancellation ? (
+          <>
+            <p>
+              <strong>{tripPendingCancellation.trainName}</strong> from{' '}
+              {tripPendingCancellation.serviceFrom} to {tripPendingCancellation.serviceTo} departs{' '}
+              {formatScheduleDateTime(tripPendingCancellation.departureAt)}.
+            </p>
+            <p>
+              Only reserved-seat tickets on this schedule will be cancelled and notified by email.
+              Separately scheduled return trains remain active. This action cannot be undone.
+            </p>
+          </>
+        ) : null}
+      </ConfirmationDialog>
     </main>
   );
 }

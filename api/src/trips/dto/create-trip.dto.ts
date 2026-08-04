@@ -17,7 +17,13 @@ export class CreateTripDto {
 
   @ApiProperty({ example: '2026-08-20' })
   @IsDateString()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
   departureDate!: string;
+
+  @ApiProperty({ example: '2026-08-21' })
+  @IsDateString()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  arrivalDate!: string;
 
   @ApiProperty({ example: 'Yal Devi' })
   @IsString()

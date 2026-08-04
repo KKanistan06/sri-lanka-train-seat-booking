@@ -4,8 +4,11 @@ import { useLocation } from 'wouter';
 import * as api from '../api/booking';
 import { ApiError } from '../api/client';
 import { useAuth } from '../hooks/useAuth';
+import { ConfirmationDialog, Notice, NoticeTone } from '../components/Feedback';
 
 const fieldClass = 'block w-full min-w-0 border border-slate-300 rounded-md px-3 py-2 text-sm';
+
+type FeedbackState = { tone: NoticeTone; title: string; message?: string };
 
 export function ProfilePage() {
   const { logout } = useAuth();
@@ -18,9 +21,13 @@ export function ProfilePage() {
   const [phone, setPhone] = useState('');
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
-  const [profileMessage, setProfileMessage] = useState<string | null>(null);
-  const [passwordMessage, setPasswordMessage] = useState<string | null>(null);
-  const [cancellationMessage, setCancellationMessage] = useState<string | null>(null);
+  const [profileFeedback, setProfileFeedback] = useState<FeedbackState | null>(null);
+  const [passwordFeedback, setPasswordFeedback] = useState<FeedbackState | null>(null);
+  const [cancellationFeedback, setCancellationFeedback] = useState<FeedbackState | null>(null);
+  const [journeyPendingCancellation, setJourneyPendingCancellation] = useState<{
+    reservation: api.Reservation;
+    journey: api.Reservation['journeys'][number];
+  } | null>(null);
 
   useEffect(() => {
     if (!profileQuery.data) return;
@@ -32,50 +39,67 @@ export function ProfilePage() {
   const updateMutation = useMutation({
     mutationFn: () => api.updateProfile({ firstName, lastName, phone: phone || undefined }),
     onSuccess: async () => {
-      setProfileMessage('Profile updated.');
+      setProfileFeedback({ tone: 'success', title: 'Profile updated' });
       await queryClient.invalidateQueries({ queryKey: ['profile'] });
     },
     onError: (error) =>
-      setProfileMessage(error instanceof ApiError ? error.message : 'Unable to update profile.'),
+      setProfileFeedback({
+        tone: 'error',
+        title: 'Unable to update profile',
+        message: error instanceof ApiError ? error.message : 'Your profile changes could not be saved.',
+      }),
   });
 
   const passwordMutation = useMutation({
     mutationFn: () => api.changePassword(currentPassword, newPassword),
     onSuccess: async () => {
-      setPasswordMessage('Password changed. Please log in again.');
+      setPasswordFeedback({ tone: 'success', title: 'Password changed' });
       await logout();
       navigate('/login');
     },
     onError: (error) =>
-      setPasswordMessage(error instanceof ApiError ? error.message : 'Unable to change password.'),
+      setPasswordFeedback({
+        tone: 'error',
+        title: 'Unable to change password',
+        message: error instanceof ApiError ? error.message : 'The password could not be changed.',
+      }),
   });
 
   const cancelMutation = useMutation({
     mutationFn: ({ reservationId, tripId }: { reservationId: string; tripId: string }) =>
       api.cancelReservationJourney(reservationId, tripId),
     onSuccess: async () => {
-      setCancellationMessage('Selected journey cancelled. Any separately scheduled return journey remains active.');
+      setJourneyPendingCancellation(null);
+      setCancellationFeedback({
+        tone: 'success',
+        title: 'Journey cancelled',
+        message: 'The selected journey was cancelled and its seats were released. Any separate return schedule remains active.',
+      });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['reservations'] }),
         queryClient.invalidateQueries({ queryKey: ['availability'] }),
         queryClient.invalidateQueries({ queryKey: ['journey-search'] }),
       ]);
     },
-    onError: (error) =>
-      setCancellationMessage(
-        error instanceof ApiError ? error.message : 'Unable to cancel the reservation.',
-      ),
+    onError: (error) => {
+      setJourneyPendingCancellation(null);
+      setCancellationFeedback({
+        tone: 'error',
+        title: 'Unable to cancel journey',
+        message: error instanceof ApiError ? error.message : 'The selected journey could not be cancelled.',
+      });
+    },
   });
 
   const submitProfile = (event: FormEvent) => {
     event.preventDefault();
-    setProfileMessage(null);
+    setProfileFeedback(null);
     updateMutation.mutate();
   };
 
   const submitPassword = (event: FormEvent) => {
     event.preventDefault();
-    setPasswordMessage(null);
+    setPasswordFeedback(null);
     passwordMutation.mutate();
   };
 
@@ -83,12 +107,8 @@ export function ProfilePage() {
     reservation: api.Reservation,
     journey: api.Reservation['journeys'][number],
   ) => {
-    const confirmed = window.confirm(
-      `Cancel only ${journey.from} to ${journey.to} on ${formatScheduleDateTime(journey.departs)}?\n\nAll seats for this scheduled journey will be released. Any separately scheduled return journey remains active. This action cannot be undone.`,
-    );
-    if (!confirmed) return;
-    setCancellationMessage(null);
-    cancelMutation.mutate({ reservationId: reservation.id, tripId: journey.tripId });
+    setCancellationFeedback(null);
+    setJourneyPendingCancellation({ reservation, journey });
   };
 
   const reservations = reservationsQuery.data ?? [];
@@ -135,7 +155,11 @@ export function ProfilePage() {
                 <input id="profile-phone" type="tel" value={phone} onChange={(event) => setPhone(event.target.value)} className={fieldClass} />
               </div>
             </div>
-            {profileMessage && <p className="text-sm text-slate-600">{profileMessage}</p>}
+            {profileFeedback && (
+              <Notice tone={profileFeedback.tone} title={profileFeedback.title} onDismiss={() => setProfileFeedback(null)}>
+                {profileFeedback.message}
+              </Notice>
+            )}
             <button type="submit" disabled={updateMutation.isPending} className="bg-rail-600 hover:bg-rail-500 disabled:opacity-50 text-white rounded-md px-4 py-2 text-sm font-medium">
               {updateMutation.isPending ? 'Updating…' : 'Update profile'}
             </button>
@@ -154,7 +178,11 @@ export function ProfilePage() {
             <label htmlFor="new-password" className="block text-sm text-slate-600 mb-2">New password</label>
             <input id="new-password" type="password" required minLength={12} maxLength={72} autoComplete="new-password" value={newPassword} onChange={(event) => setNewPassword(event.target.value)} className={fieldClass} />
           </div>
-          {passwordMessage && <p className="text-sm text-slate-600">{passwordMessage}</p>}
+          {passwordFeedback && (
+            <Notice tone={passwordFeedback.tone} title={passwordFeedback.title} onDismiss={() => setPasswordFeedback(null)}>
+              {passwordFeedback.message}
+            </Notice>
+          )}
           <button type="submit" disabled={passwordMutation.isPending} className="bg-rail-600 hover:bg-rail-500 disabled:opacity-50 text-white rounded-md px-4 py-2 text-sm font-medium">
             {passwordMutation.isPending ? 'Changing…' : 'Change password'}
           </button>
@@ -169,10 +197,14 @@ export function ProfilePage() {
           </p>
         </div>
 
-        {cancellationMessage && (
-          <p className={cancelMutation.isError ? 'text-sm text-red-600' : 'text-sm text-slate-600'}>
-            {cancellationMessage}
-          </p>
+        {cancellationFeedback && (
+          <Notice
+            tone={cancellationFeedback.tone}
+            title={cancellationFeedback.title}
+            onDismiss={() => setCancellationFeedback(null)}
+          >
+            {cancellationFeedback.message}
+          </Notice>
         )}
 
         {reservationsQuery.isLoading ? (
@@ -205,6 +237,40 @@ export function ProfilePage() {
           </div>
         )}
       </section>
+
+
+      <ConfirmationDialog
+        open={journeyPendingCancellation !== null}
+        title="Cancel this journey?"
+        confirmLabel="Cancel journey"
+        cancelLabel="Keep booking"
+        destructive
+        busy={cancelMutation.isPending}
+        onCancel={() => {
+          if (!cancelMutation.isPending) setJourneyPendingCancellation(null);
+        }}
+        onConfirm={() => {
+          if (!journeyPendingCancellation) return;
+          cancelMutation.mutate({
+            reservationId: journeyPendingCancellation.reservation.id,
+            tripId: journeyPendingCancellation.journey.tripId,
+          });
+        }}
+      >
+        {journeyPendingCancellation ? (
+          <>
+            <p>
+              <strong>{journeyPendingCancellation.journey.trainName}</strong> from{' '}
+              {journeyPendingCancellation.journey.from} to {journeyPendingCancellation.journey.to}{' '}
+              departs {formatScheduleDateTime(journeyPendingCancellation.journey.departs)}.
+            </p>
+            <p>
+              All seats for this journey will be released. A separately scheduled return journey
+              remains active. This action cannot be undone.
+            </p>
+          </>
+        ) : null}
+      </ConfirmationDialog>
     </main>
   );
 }
@@ -373,18 +439,13 @@ function classLabel(value: string) {
 }
 
 function emailDeliveryLabel(reservation: api.Reservation): string {
-  if (reservation.emailDelivery.status === 'accepted') {
-    return reservation.emailDelivery.mode === 'capture'
-      ? 'available in the local SMTP inbox'
-      : 'accepted by the SMTP provider';
-  }
   const labels: Record<api.Reservation['emailDelivery']['status'], string> = {
-    not_requested: 'not requested',
-    disabled: 'disabled in this environment',
-    pending: 'waiting to send',
-    retrying: 'retry scheduled',
-    accepted: 'accepted by the SMTP provider',
-    failed: 'delivery failed',
+    not_requested: 'not available',
+    disabled: 'not available',
+    pending: 'processing',
+    retrying: 'processing',
+    accepted: 'sent',
+    failed: 'not sent',
   };
   return labels[reservation.emailDelivery.status];
 }

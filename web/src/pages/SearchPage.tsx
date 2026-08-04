@@ -1,18 +1,19 @@
-import { FormEvent, useState } from 'react';
+import { FormEvent, useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useLocation } from 'wouter';
 import * as api from '../api/booking';
 import { ApiError } from '../api/client';
 import { SeatGrid } from '../components/SeatGrid';
 import { useAuth } from '../hooks/useAuth';
+import { Notice, NoticeTone } from '../components/Feedback';
 
 const fieldClass =
   'block w-full min-w-0 border border-slate-300 rounded-md px-3 py-2 text-sm bg-white disabled:bg-slate-100';
 
-function formatTime(value: string) {
+function formatJourneyDateTime(value: string) {
   return new Intl.DateTimeFormat('en-LK', {
-    hour: '2-digit',
-    minute: '2-digit',
+    dateStyle: 'medium',
+    timeStyle: 'short',
     timeZone: 'Asia/Colombo',
   }).format(new Date(value));
 }
@@ -35,21 +36,40 @@ function localDateToday() {
   return local.toISOString().slice(0, 10);
 }
 
-function reservationConfirmationMessage(reservation: api.Reservation): string {
-  const prefix = `Reservation ${reservation.id} is confirmed.`;
+type BookingFeedback = {
+  tone: NoticeTone;
+  title: string;
+  message: string;
+};
+
+function reservationConfirmationFeedback(reservation: api.Reservation): BookingFeedback {
   switch (reservation.emailDelivery.status) {
     case 'accepted':
-      return reservation.emailDelivery.mode === 'capture'
-        ? `${prefix} The confirmation is available in the local email inbox at http://localhost:8025.`
-        : `${prefix} Your SMTP provider accepted the confirmation email for delivery.`;
+      return {
+        tone: 'success',
+        title: 'Booking confirmed',
+        message: 'Your reserved-seat ticket and QR code have been sent to your verified email.',
+      };
+    case 'pending':
     case 'retrying':
-      return `${prefix} The email provider has not accepted the confirmation yet; automatic retry is scheduled.`;
+      return {
+        tone: 'warning',
+        title: 'Booking confirmed',
+        message: 'Your seats are reserved. The confirmation email is still being processed.',
+      };
     case 'failed':
-      return `${prefix} The confirmation email reached its retry limit. The booking remains valid; contact support with the reservation number.`;
     case 'disabled':
-      return `${prefix} Email delivery is not configured in this environment.`;
+      return {
+        tone: 'warning',
+        title: 'Booking confirmed',
+        message: 'Your seats are reserved, but the confirmation email could not be sent. The booking remains available in your passenger profile.',
+      };
     default:
-      return `${prefix} The confirmation email is waiting for delivery.`;
+      return {
+        tone: 'info',
+        title: 'Booking confirmed',
+        message: 'Your seats are reserved. You can view the booking in your passenger profile.',
+      };
   }
 }
 
@@ -105,8 +125,8 @@ function JourneyTable({
                         {formatServiceStart(option.serviceDepartureAt)}
                       </span>
                     </td>
-                    <td className="py-3 pr-4">{formatTime(option.departs)}</td>
-                    <td className="py-3 pr-4">{formatTime(option.arrives)}</td>
+                    <td className="py-3 pr-4">{formatJourneyDateTime(option.departs)}</td>
+                    <td className="py-3 pr-4">{formatJourneyDateTime(option.arrives)}</td>
                     <td className="py-3 pr-4">{classLabel(option.travelClass)}</td>
                     <td className="py-3 pr-4">{option.available}</td>
                     <td className="py-3 pr-4">LKR {option.price.toFixed(2)}</td>
@@ -147,15 +167,21 @@ export function SearchPage() {
   const [selectedReturn, setSelectedReturn] = useState<api.JourneyOption | null>(null);
   const [outboundSeats, setOutboundSeats] = useState<number[]>([]);
   const [returnSeats, setReturnSeats] = useState<number[]>([]);
-  const [message, setMessage] = useState<string | null>(null);
+  const [bookingFeedback, setBookingFeedback] = useState<BookingFeedback | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reservationError, setReservationError] = useState<string | null>(null);
   const [reservationAttemptKey, setReservationAttemptKey] = useState(() => crypto.randomUUID());
 
+  useEffect(() => {
+    if (!bookingFeedback) return;
+    const timeout = window.setTimeout(() => setBookingFeedback(null), 8_000);
+    return () => window.clearTimeout(timeout);
+  }, [bookingFeedback]);
+
   const resetReservationAttempt = () => {
     setReservationAttemptKey(crypto.randomUUID());
     setReservationError(null);
-    setMessage(null);
+    setBookingFeedback(null);
   };
 
   const clearSearchSelection = () => {
@@ -187,7 +213,7 @@ export function SearchPage() {
       setSelectedReturn(null);
       setOutboundSeats([]);
       setReturnSeats([]);
-      setMessage(null);
+      setBookingFeedback(null);
       setError(null);
       setReservationError(null);
       setReservationAttemptKey(crypto.randomUUID());
@@ -261,7 +287,7 @@ export function SearchPage() {
         ],
       }),
     onSuccess: async (reservation) => {
-      setMessage(reservationConfirmationMessage(reservation));
+      setBookingFeedback(reservationConfirmationFeedback(reservation));
       setReservationError(null);
       setReservationAttemptKey(crypto.randomUUID());
       setOutboundSeats([]);
@@ -356,11 +382,26 @@ export function SearchPage() {
             </div>
           )}
         </div>
-        {error && <p className="text-sm text-red-600">{error}</p>}
         <button type="submit" disabled={searchMutation.isPending || stationsQuery.isLoading} className="bg-rail-600 hover:bg-rail-500 disabled:opacity-50 text-white rounded-md px-4 py-2 text-sm font-medium">
           {searchMutation.isPending ? 'Searching…' : 'Search trains'}
         </button>
       </form>
+
+      {bookingFeedback && (
+        <Notice
+          tone={bookingFeedback.tone}
+          title={bookingFeedback.title}
+          onDismiss={() => setBookingFeedback(null)}
+        >
+          {bookingFeedback.message}
+        </Notice>
+      )}
+
+      {error && (
+        <Notice tone="error" title="Unable to search" onDismiss={() => setError(null)}>
+          {error}
+        </Notice>
+      )}
 
       {results && (
         <>
@@ -390,8 +431,11 @@ export function SearchPage() {
       {selectedOutbound && (!returnEnabled || selectedReturn) && (
         <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
           <p className="text-sm text-slate-600">Estimated total: <span className="font-semibold">LKR {estimatedTotal.toFixed(2)}</span></p>
-          {message && <p className="text-sm text-rail-700 bg-rail-50 border border-rail-100 rounded-md px-3 py-2">{message}</p>}
-          {reservationError && <p className="text-sm text-red-600 bg-red-50 border border-red-200 rounded-md px-3 py-2">{reservationError}</p>}
+          {reservationError && (
+            <Notice tone="error" title="Reservation failed" onDismiss={() => setReservationError(null)}>
+              {reservationError}
+            </Notice>
+          )}
           <button
             type="button"
             disabled={!seatsReady || reservationMutation.isPending}

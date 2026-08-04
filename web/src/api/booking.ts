@@ -342,6 +342,7 @@ export const getAuditLogs = (limit = 30) =>
 export const createTrip = (input: {
   routeId: number;
   departureDate: string;
+  arrivalDate: string;
   trainName: string;
   departureTime: string;
   arrivalTime: string;

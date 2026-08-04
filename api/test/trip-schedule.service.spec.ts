@@ -39,6 +39,91 @@ describe('TripsService schedule management', () => {
     expect(query).toHaveBeenCalledWith(expect.stringContaining('origin_stop.stop_order = 0'), [4]);
   });
 
+  it('stores an overnight schedule with an explicit next-day arrival date', async () => {
+    const tripId = 'a6676f70-69d0-4c8b-a7f9-a0dd208198eb';
+    const where = jest.fn().mockResolvedValue([{ id: 4 }]);
+    const from = jest.fn().mockReturnValue({ where });
+    const db = { select: jest.fn().mockReturnValue({ from }) };
+    const query = jest.fn().mockResolvedValue({
+      rows: [
+        { id: 10, name: 'Colombo Fort' },
+        { id: 11, name: 'Badulla' },
+      ],
+    });
+    const clientQuery = jest
+      .fn()
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({
+        rows: [{
+          id: tripId,
+          route_id: 4,
+          departure_date: '2099-08-04',
+          status: 'scheduled',
+          train_name: 'Night Mail',
+          service_code: 'ADMIN-NIGHT',
+        }],
+      })
+      .mockResolvedValue({ rows: [] });
+    const release = jest.fn();
+    const pool = {
+      query,
+      connect: jest.fn().mockResolvedValue({ query: clientQuery, release }),
+    };
+    const service = new TripsService(db as any, pool as any, {} as any, {} as any);
+
+    const result = await service.createTrip({
+      routeId: 4,
+      departureDate: '2099-08-04',
+      arrivalDate: '2099-08-05',
+      trainName: 'Night Mail',
+      serviceCode: 'ADMIN-NIGHT',
+      departureTime: '20:00',
+      arrivalTime: '05:00',
+      direction: 'forward',
+    });
+
+    expect(result.departureAt).toBe('2099-08-04T14:30:00.000Z');
+    expect(result.arrivalAt).toBe('2099-08-04T23:30:00.000Z');
+    const stopInserts = clientQuery.mock.calls.filter(([sql]) =>
+      String(sql).includes('INSERT INTO trip_stop_times'),
+    );
+    expect(stopInserts).toHaveLength(2);
+    expect((stopInserts[0][1][3] as Date).toISOString()).toBe('2099-08-04T14:30:00.000Z');
+    expect((stopInserts[1][1][3] as Date).toISOString()).toBe('2099-08-04T23:30:00.000Z');
+    expect(release).toHaveBeenCalled();
+  });
+
+  it('rejects an arrival date and time that is not after departure', async () => {
+    const service = new TripsService({} as any, {} as any, {} as any, {} as any);
+
+    await expect(service.createTrip({
+      routeId: 4,
+      departureDate: '2099-08-04',
+      arrivalDate: '2099-08-04',
+      trainName: 'Invalid Night Mail',
+      departureTime: '20:00',
+      arrivalTime: '05:00',
+      direction: 'forward',
+    })).rejects.toThrow('Arrival must be after departure');
+  });
+
+  it('searches overnight journeys by the passenger segment departure date', async () => {
+    const query = jest.fn().mockResolvedValue({ rows: [] });
+    const service = new TripsService({} as any, { query } as any, {} as any, {} as any);
+
+    await service.searchJourneys({
+      date: '2099-08-05',
+      from: 'Kandy',
+      to: 'Badulla',
+      passengers: 1,
+    });
+
+    expect(query).toHaveBeenCalledWith(
+      expect.stringContaining("(origin_stop.scheduled_departure AT TIME ZONE 'Asia/Colombo')::date = $1::date"),
+      ['2099-08-05', 'Kandy', 'Badulla'],
+    );
+  });
+
   it('cancels only the selected schedule and queues reserved-passenger notifications', async () => {
     const tripId = 'a6676f70-69d0-4c8b-a7f9-a0dd208198eb';
     const reservationId = '2e006796-0417-4afd-844c-17f141089b90';
