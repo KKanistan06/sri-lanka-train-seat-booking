@@ -155,6 +155,13 @@ describe('Authentication and role isolation', () => {
       .expect(403);
   });
 
+  it('rejects passengers from cancelling scheduled trains', async () => {
+    await request(app.getHttpServer())
+      .patch(`/trips/${randomUUID()}/cancel`)
+      .set('Authorization', `Bearer ${passengerToken}`)
+      .expect(403);
+  });
+
   it('rejects administrators from passenger booking APIs', async () => {
     await request(app.getHttpServer())
       .get('/bookings/me')

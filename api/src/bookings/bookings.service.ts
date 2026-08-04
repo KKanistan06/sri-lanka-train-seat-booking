@@ -227,29 +227,59 @@ export class BookingsService {
   }
 
   async cancelReservation(reservationId: string, requester: AuthenticatedUser) {
-    const owner = await this.pool.query<{ passenger_id: string }>(
-      'SELECT passenger_id FROM reservations WHERE id = $1',
-      [reservationId],
-    );
-    if (!owner.rows[0]) throw new NotFoundException(`Reservation ${reservationId} not found`);
-    if (owner.rows[0].passenger_id !== requester.id) {
-      throw new ForbiddenException('You can only cancel your own reservations');
-    }
-
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      await client.query(
-        `UPDATE reservations SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, now())
-         WHERE id = $1 AND status = 'confirmed'`,
+      const reservationResult = await client.query<{
+        passenger_id: string;
+        status: 'confirmed' | 'cancelled';
+      }>(
+        `SELECT passenger_id, status
+         FROM reservations
+         WHERE id = $1
+         FOR UPDATE`,
         [reservationId],
       );
-      await client.query(
-        `UPDATE bookings SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, now())
-         WHERE reservation_id = $1 AND status = 'confirmed'`,
-        [reservationId],
-      );
-      await client.query('COMMIT');
+      const reservation = reservationResult.rows[0];
+      if (!reservation) throw new NotFoundException(`Reservation ${reservationId} not found`);
+      if (reservation.passenger_id !== requester.id) {
+        throw new ForbiddenException('You can only cancel your own reservations');
+      }
+      if (reservation.status === 'cancelled') {
+        await client.query('COMMIT');
+      } else {
+        const departureResult = await client.query<{ first_departure: Date | string | null }>(
+          `SELECT MIN(origin_stop.scheduled_departure) AS first_departure
+           FROM bookings b
+           JOIN trips t ON t.id = b.trip_id
+           JOIN stations origin_station
+             ON origin_station.route_id = t.route_id
+            AND origin_station.sequence_index = b.origin_sequence_index
+           JOIN trip_stop_times origin_stop
+             ON origin_stop.trip_id = t.id AND origin_stop.station_id = origin_station.id
+           WHERE b.reservation_id = $1`,
+          [reservationId],
+        );
+        const firstDeparture = departureResult.rows[0]?.first_departure;
+        if (!firstDeparture) {
+          throw new BadRequestException('Reservation has no scheduled journey to cancel');
+        }
+        if (new Date(firstDeparture).getTime() <= Date.now()) {
+          throw new BadRequestException('Past or already-started reservations cannot be cancelled');
+        }
+
+        await client.query(
+          `UPDATE reservations SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, now())
+           WHERE id = $1`,
+          [reservationId],
+        );
+        await client.query(
+          `UPDATE bookings SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, now())
+           WHERE reservation_id = $1 AND status = 'confirmed'`,
+          [reservationId],
+        );
+        await client.query('COMMIT');
+      }
     } catch (error) {
       await client.query('ROLLBACK');
       throw error;
@@ -350,7 +380,8 @@ export class BookingsService {
          ON origin_stop.trip_id = t.id AND origin_stop.station_id = origin_station.id
        JOIN trip_stop_times destination_stop
          ON destination_stop.trip_id = t.id AND destination_stop.station_id = destination_station.id
-       WHERE t.id = $1`,
+       WHERE t.id = $1
+       FOR SHARE OF t`,
       [journey.tripId, journey.origin, journey.destination],
     );
     const row = result.rows[0];

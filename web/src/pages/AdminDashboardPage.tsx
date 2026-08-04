@@ -77,6 +77,27 @@ export function AdminDashboardPage() {
     },
   });
 
+  const cancelTripMutation = useMutation({
+    mutationFn: (selectedTripId: string) => api.cancelTrip(selectedTripId),
+    onSuccess: async (result) => {
+      setScheduleMessage(
+        `Trip cancelled. ${result.cancelledReservations} reservation(s) and ${result.cancelledBookings} seat booking(s) were cancelled.`,
+      );
+      if (tripId === result.id) setTripId('');
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['trips', routeId] }),
+        queryClient.invalidateQueries({ queryKey: ['admin-summary'] }),
+        queryClient.invalidateQueries({ queryKey: ['revenue'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin-audit'] }),
+        queryClient.invalidateQueries({ queryKey: ['occupancy', result.id] }),
+        queryClient.invalidateQueries({ queryKey: ['journey-search'] }),
+      ]);
+    },
+    onError: (error) => {
+      setScheduleMessage(error instanceof ApiError ? error.message : 'Unable to cancel trip.');
+    },
+  });
+
   const occupancyByCoach = useMemo(() => {
     const result = new Map<string, { seats: Set<string>; occupied: Set<string> }>();
     for (const row of occupancyQuery.data ?? []) {
@@ -102,6 +123,15 @@ export function AdminDashboardPage() {
     event.preventDefault();
     setScheduleMessage(null);
     if (routeId !== '' && departureDate) createTripMutation.mutate();
+  };
+
+  const requestTripCancellation = (trip: api.Trip) => {
+    const confirmed = window.confirm(
+      `Cancel ${trip.trainName} from ${trip.serviceFrom} to ${trip.serviceTo} on ${formatScheduleDateTime(trip.departureAt)}?\n\nThis removes the train from passenger search and cancels every affected reservation. This action cannot be undone.`,
+    );
+    if (!confirmed) return;
+    setScheduleMessage(null);
+    cancelTripMutation.mutate(trip.id);
   };
 
   return (
@@ -239,7 +269,7 @@ export function AdminDashboardPage() {
 
         {routeId !== '' && (
           <div className="space-y-3">
-            <h3 className="text-sm font-medium text-slate-700">Scheduled trains</h3>
+            <h3 className="text-sm font-medium text-slate-700">Train schedules</h3>
             {tripsQuery.isLoading ? (
               <p className="text-sm text-slate-500">Loading schedules…</p>
             ) : tripsQuery.data?.length ? (
@@ -252,7 +282,8 @@ export function AdminDashboardPage() {
                       <th className="py-2 pr-4">To</th>
                       <th className="py-2 pr-4">Departure</th>
                       <th className="py-2 pr-4">Arrival</th>
-                      <th className="py-2">Status</th>
+                      <th className="py-2 pr-4">Status</th>
+                      <th className="py-2 text-right">Action</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -266,7 +297,35 @@ export function AdminDashboardPage() {
                         <td className="py-2 pr-4">{trip.serviceTo}</td>
                         <td className="py-2 pr-4">{formatScheduleDateTime(trip.departureAt)}</td>
                         <td className="py-2 pr-4">{formatScheduleDateTime(trip.arrivalAt)}</td>
-                        <td className="py-2 capitalize">{trip.status}</td>
+                        <td className="py-2 pr-4">
+                          <span
+                            className={
+                              trip.status === 'scheduled'
+                                ? 'inline-flex rounded-full bg-emerald-50 px-2 py-1 text-xs font-medium text-emerald-700'
+                                : trip.status === 'cancelled'
+                                  ? 'inline-flex rounded-full bg-red-50 px-2 py-1 text-xs font-medium text-red-700'
+                                  : 'inline-flex rounded-full bg-slate-100 px-2 py-1 text-xs font-medium text-slate-600'
+                            }
+                          >
+                            {trip.status.charAt(0).toUpperCase() + trip.status.slice(1)}
+                          </span>
+                        </td>
+                        <td className="py-2 text-right">
+                          {trip.status === 'scheduled' && new Date(trip.departureAt).getTime() > Date.now() ? (
+                            <button
+                              type="button"
+                              onClick={() => requestTripCancellation(trip)}
+                              disabled={cancelTripMutation.isPending}
+                              className="rounded-md border border-red-300 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+                            >
+                              {cancelTripMutation.isPending && cancelTripMutation.variables === trip.id
+                                ? 'Cancelling…'
+                                : 'Cancel trip'}
+                            </button>
+                          ) : (
+                            <span className="text-xs text-slate-400">—</span>
+                          )}
+                        </td>
                       </tr>
                     ))}
                   </tbody>

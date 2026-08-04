@@ -43,6 +43,21 @@ export interface JourneyOption {
   isReferenceData: boolean;
 }
 
+export interface CancelTripResult {
+  id: string;
+  routeId: number;
+  departureDate: string;
+  status: 'cancelled';
+  trainName: string;
+  serviceCode: string | null;
+  serviceFrom: string;
+  serviceTo: string;
+  departureAt: string;
+  arrivalAt: string;
+  cancelledReservations: number;
+  cancelledBookings: number;
+}
+
 @Injectable()
 export class TripsService {
   constructor(
@@ -164,6 +179,101 @@ export class TripsService {
       if (error?.code === '23505') {
         throw new ConflictException('This route already has the same service code on that date');
       }
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async cancelTrip(tripId: string): Promise<CancelTripResult> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const tripResult = await client.query(
+        `SELECT
+           t.id,
+           t.route_id,
+           t.departure_date,
+           t.status,
+           t.train_name,
+           t.service_code,
+           origin_station.name AS service_from,
+           destination_station.name AS service_to,
+           origin_stop.scheduled_departure AS departure_at,
+           destination_stop.scheduled_arrival AS arrival_at
+         FROM trips t
+         JOIN trip_stop_times origin_stop
+           ON origin_stop.trip_id = t.id AND origin_stop.stop_order = 0
+         JOIN stations origin_station ON origin_station.id = origin_stop.station_id
+         JOIN LATERAL (
+           SELECT stop.station_id, stop.scheduled_arrival
+           FROM trip_stop_times stop
+           WHERE stop.trip_id = t.id
+           ORDER BY stop.stop_order DESC
+           LIMIT 1
+         ) destination_stop ON true
+         JOIN stations destination_station ON destination_station.id = destination_stop.station_id
+         WHERE t.id = $1
+         FOR UPDATE OF t`,
+        [tripId],
+      );
+      const trip = tripResult.rows[0];
+      if (!trip) throw new NotFoundException(`Trip ${tripId} not found`);
+      if (trip.status === 'cancelled') {
+        throw new ConflictException('This scheduled trip is already cancelled');
+      }
+      if (trip.status !== 'scheduled') {
+        throw new BadRequestException(`Trip is ${trip.status} and cannot be cancelled`);
+      }
+      if (new Date(trip.departure_at).getTime() <= Date.now()) {
+        throw new BadRequestException('A trip cannot be cancelled after its departure time');
+      }
+
+      const affectedReservations = await client.query<{ reservation_id: string }>(
+        `SELECT DISTINCT reservation_id
+         FROM bookings
+         WHERE trip_id = $1
+           AND status = 'confirmed'
+           AND reservation_id IS NOT NULL
+         ORDER BY reservation_id`,
+        [tripId],
+      );
+      const reservationIds = affectedReservations.rows.map((row) => row.reservation_id);
+
+      const cancelledBookings = reservationIds.length > 0
+        ? await client.query(
+            `UPDATE bookings
+             SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, now())
+             WHERE status = 'confirmed'
+               AND (trip_id = $1 OR reservation_id = ANY($2::uuid[]))`,
+            [tripId, reservationIds],
+          )
+        : await client.query(
+            `UPDATE bookings
+             SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, now())
+             WHERE trip_id = $1 AND status = 'confirmed'`,
+            [tripId],
+          );
+
+      if (reservationIds.length > 0) {
+        await client.query(
+          `UPDATE reservations
+           SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, now())
+           WHERE id = ANY($1::uuid[]) AND status = 'confirmed'`,
+          [reservationIds],
+        );
+      }
+      await client.query(`UPDATE trips SET status = 'cancelled' WHERE id = $1`, [tripId]);
+      await client.query('COMMIT');
+
+      return {
+        ...this.mapTripRow({ ...trip, status: 'cancelled' }),
+        status: 'cancelled',
+        cancelledReservations: reservationIds.length,
+        cancelledBookings: cancelledBookings.rowCount ?? 0,
+      };
+    } catch (error) {
+      await client.query('ROLLBACK');
       throw error;
     } finally {
       client.release();

@@ -29,6 +29,12 @@ export interface Trip {
   arrivalAt: string;
 }
 
+export interface CancelTripResult extends Trip {
+  status: 'cancelled';
+  cancelledReservations: number;
+  cancelledBookings: number;
+}
+
 export interface SeatAvailability {
   seatId: number;
   coachNumber: string;
@@ -199,6 +205,9 @@ export const searchJourneys = (input: {
   if (input.returnDate) query.set('returnDate', input.returnDate);
   return apiRequest<JourneySearchResponse>(`/trips/search?${query}`, { auth: false });
 };
+
+export const cancelTrip = (tripId: string) =>
+  apiRequest<CancelTripResult>(`/trips/${tripId}/cancel`, { method: 'PATCH' });
 
 export const getAvailability = (
   tripId: string,

@@ -28,6 +28,7 @@ describe('Bookings concurrency (GiST exclusion constraint)', () => {
   let pool: Pool;
   let tokenA: string;
   let tokenB: string;
+  let adminToken: string;
   const createdRouteIds: number[] = [];
   const createdUserIds: string[] = [];
 
@@ -53,9 +54,14 @@ describe('Bookings concurrency (GiST exclusion constraint)', () => {
     // (trip_id, seat_id, leg), not to
     // which passenger is making the request -- two concurrent attempts
     // conflict identically whether they come from the same token or two
-    // different ones, so a fixed pool of two tokens exercises the exact
+    // different ones, so two fixed passenger tokens exercise the exact
     // same concurrency behavior without hammering an unrelated endpoint.
-    [tokenA, tokenB] = await Promise.all([registerUser(), registerUser()]);
+    // A third administrator token is used only for schedule-cancellation coverage.
+    [tokenA, tokenB, adminToken] = await Promise.all([
+      registerUser(),
+      registerUser(),
+      registerUser('admin'),
+    ]);
   });
 
   afterAll(async () => {
@@ -210,14 +216,14 @@ describe('Bookings concurrency (GiST exclusion constraint)', () => {
     return trip.rows[0].id;
   }
 
-  async function registerUser(): Promise<string> {
+  async function registerUser(role: 'passenger' | 'admin' = 'passenger'): Promise<string> {
     const email = `user-${randomUUID()}@test.local`;
     const password = 'TestPass123!';
     const user = await pool.query<{ id: string }>(
       `INSERT INTO users (email, password_hash, role, first_name, last_name)
-       VALUES ($1, $2, 'passenger', 'Concurrency', 'Tester')
+       VALUES ($1, $2, $3, 'Concurrency', 'Tester')
        RETURNING id`,
-      [email, await bcrypt.hash(password, 4)],
+      [email, await bcrypt.hash(password, 4), role],
     );
     createdUserIds.push(user.rows[0].id);
     const res = await request(app.getHttpServer())
@@ -425,6 +431,55 @@ describe('Bookings concurrency (GiST exclusion constraint)', () => {
         journeys: [{ tripId, origin: 0, destination: 2, seatIds: selectedSeats }],
       })
       .expect(201);
+  });
+
+
+  it('lets an administrator cancel a future train and atomically release affected reservations', async () => {
+    const { seatId, tripId } = await createFixture();
+    const reservation = await request(app.getHttpServer())
+      .post('/reservations')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({
+        passengerCount: 1,
+        idempotencyKey: randomUUID(),
+        journeys: [{ tripId, origin: 0, destination: 2, seatIds: [seatId] }],
+      })
+      .expect(201);
+
+    const cancelled = await request(app.getHttpServer())
+      .patch(`/trips/${tripId}/cancel`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .expect(200);
+
+    expect(cancelled.body).toMatchObject({
+      id: tripId,
+      status: 'cancelled',
+      cancelledReservations: 1,
+      cancelledBookings: 1,
+    });
+
+    const databaseState = await pool.query(
+      `SELECT
+         t.status AS trip_status,
+         r.status AS reservation_status,
+         b.status AS booking_status
+       FROM trips t
+       JOIN bookings b ON b.trip_id = t.id
+       JOIN reservations r ON r.id = b.reservation_id
+       WHERE t.id = $1 AND r.id = $2`,
+      [tripId, reservation.body.id],
+    );
+    expect(databaseState.rows[0]).toEqual({
+      trip_status: 'cancelled',
+      reservation_status: 'cancelled',
+      booking_status: 'cancelled',
+    });
+
+    await request(app.getHttpServer())
+      .post(`/trips/${tripId}/bookings`)
+      .set('Authorization', `Bearer ${tokenB}`)
+      .send({ seatId, origin: 0, destination: 2, idempotencyKey: randomUUID() })
+      .expect(400);
   });
 
   it('commits outbound and return seats together or rolls back the complete reservation', async () => {

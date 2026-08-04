@@ -4,6 +4,7 @@ import {
   Get,
   Param,
   ParseUUIDPipe,
+  Patch,
   Post,
   Query,
   UseGuards,
@@ -59,6 +60,31 @@ export class TripsController {
       },
     });
     return trip;
+  }
+
+  @Patch(':tripId/cancel')
+  @ApiBearerAuth()
+  @Roles('admin')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  async cancelTrip(
+    @Param('tripId', ParseUUIDPipe) tripId: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    const result = await this.tripsService.cancelTrip(tripId);
+    await this.audit.record({
+      actorId: user.id,
+      action: 'trip.cancel',
+      entityType: 'trip',
+      entityId: tripId,
+      metadata: {
+        routeId: result.routeId,
+        trainName: result.trainName,
+        departureDate: result.departureDate,
+        cancelledReservations: result.cancelledReservations,
+        cancelledBookings: result.cancelledBookings,
+      },
+    });
+    return result;
   }
 
   @Get(':tripId/availability')
