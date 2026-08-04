@@ -21,6 +21,8 @@ export function validateEnvironment(config: Record<string, unknown>) {
   const accessSecret = required(config, 'JWT_ACCESS_SECRET');
   const refreshSecret = required(config, 'JWT_REFRESH_SECRET');
   const otpPepper = required(config, 'OTP_PEPPER');
+  const configuredTicketSecret = String(config.TICKET_SIGNING_SECRET ?? '').trim();
+  const ticketSigningSecret = configuredTicketSecret || otpPepper;
 
   if (accessSecret.length < MIN_SECRET_LENGTH || refreshSecret.length < MIN_SECRET_LENGTH) {
     throw new Error(`JWT secrets must each contain at least ${MIN_SECRET_LENGTH} characters`);
@@ -33,6 +35,9 @@ export function validateEnvironment(config: Record<string, unknown>) {
   }
   if (otpPepper === accessSecret || otpPepper === refreshSecret) {
     throw new Error('OTP_PEPPER must be different from both JWT secrets');
+  }
+  if (configuredTicketSecret && configuredTicketSecret.length < MIN_SECRET_LENGTH) {
+    throw new Error(`TICKET_SIGNING_SECRET must contain at least ${MIN_SECRET_LENGTH} characters`);
   }
 
   for (const key of ['JWT_ACCESS_EXPIRES', 'JWT_REFRESH_EXPIRES']) {
@@ -90,7 +95,7 @@ export function validateEnvironment(config: Record<string, unknown>) {
     if (!config.CORS_ORIGIN) {
       throw new Error('CORS_ORIGIN must be explicitly configured in production');
     }
-    if (/replace_with|change_me|development/i.test(`${accessSecret} ${refreshSecret} ${otpPepper}`)) {
+    if (/replace_with|change_me|development/i.test(`${accessSecret} ${refreshSecret} ${otpPepper} ${ticketSigningSecret}`)) {
       throw new Error('Placeholder authentication secrets are not permitted in production');
     }
     if (seedAdminAccount) {
@@ -121,6 +126,7 @@ export function validateEnvironment(config: Record<string, unknown>) {
     JWT_ACCESS_SECRET: accessSecret,
     JWT_REFRESH_SECRET: refreshSecret,
     OTP_PEPPER: otpPepper,
+    TICKET_SIGNING_SECRET: ticketSigningSecret,
     CORS_ORIGIN: corsOrigin,
     DB_POOL_MAX: String(poolMax),
     EMAIL_DELIVERY_ENABLED: String(emailDeliveryEnabled),

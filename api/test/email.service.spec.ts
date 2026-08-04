@@ -1,10 +1,10 @@
 import { ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EmailService } from '../src/email/email.service';
+import { TicketService } from '../src/tickets/ticket.service';
 
 function createService(mode: 'capture' | 'smtp' = 'smtp') {
-  return new EmailService(
-    new ConfigService({
+  const config = new ConfigService({
       EMAIL_DELIVERY_ENABLED: 'true',
       EMAIL_DELIVERY_MODE: mode,
       SMTP_VERIFY_ON_STARTUP: 'false',
@@ -12,8 +12,8 @@ function createService(mode: 'capture' | 'smtp' = 'smtp') {
       SMTP_PORT: '587',
       SMTP_REQUIRE_TLS: 'true',
       SMTP_FROM: 'Sri Lanka Rail Booking <sender@example.test>',
-    }),
-  );
+    });
+  return new EmailService(config, new TicketService(config));
 }
 
 function replaceTransporter(service: EmailService, sendMail: jest.Mock) {
@@ -87,7 +87,10 @@ describe('EmailService SMTP acceptance', () => {
           from: 'Colombo Fort',
           to: 'Badulla',
           travelClass: 'second',
-          seats: ['R2-1', 'R2-2'],
+          seats: [
+            { bookingId: '11111111-1111-4111-8111-111111111111', ticketCode: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', coachNumber: 'R2', seatNumber: '1' },
+            { bookingId: '22222222-2222-4222-8222-222222222222', ticketCode: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', coachNumber: 'R2', seatNumber: '2' },
+          ],
         },
       ],
     });
@@ -99,9 +102,45 @@ describe('EmailService SMTP acceptance', () => {
       'Passengers: 2',
       'From: Colombo Fort',
       'To: Badulla',
-      'Seats: R2-1, R2-2',
+      'Seat: R2-1',
+      'Ticket code: aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
     ]) {
       expect(body).toContain(expected);
     }
+    expect(sendMail.mock.calls[0][0].attachments).toHaveLength(2);
+    expect(sendMail.mock.calls[0][0].attachments[0].content.subarray(0, 8)).toEqual(
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    );
   });
+
+  it('emails only the cancelled scheduled journey with its seat QR ticket', async () => {
+    const service = createService('capture');
+    const sendMail = jest.fn().mockResolvedValue({
+      accepted: ['passenger@example.com'], rejected: [], messageId: '<cancel@example.test>',
+    });
+    replaceTransporter(service, sendMail);
+
+    await service.sendTripCancellation('passenger@example.com', {
+      tripId: '33333333-3333-4333-8333-333333333333',
+      reservationId: '44444444-4444-4444-8444-444444444444',
+      trainName: 'Udarata Menike',
+      date: '2026-08-10',
+      departureAt: '2026-08-10T02:00:00.000Z',
+      from: 'Colombo Fort',
+      to: 'Kandy',
+      seats: [{
+        bookingId: '11111111-1111-4111-8111-111111111111',
+        ticketCode: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        coachNumber: 'R2',
+        seatNumber: '1',
+      }],
+    });
+
+    const message = sendMail.mock.calls[0][0];
+    expect(message.text).toContain('Only this scheduled train and its seat tickets were cancelled');
+    expect(message.text).toContain('return journey remains active');
+    expect(message.text).toContain('Ticket code: aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+    expect(message.attachments).toHaveLength(1);
+  });
+
 });

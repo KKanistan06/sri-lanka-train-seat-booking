@@ -32,7 +32,10 @@ export interface Trip {
 export interface CancelTripResult extends Trip {
   status: 'cancelled';
   cancelledReservations: number;
+  fullyCancelledReservations: number;
+  partiallyCancelledReservations: number;
   cancelledBookings: number;
+  cancellationEmailsQueued: number;
 }
 
 export interface SeatAvailability {
@@ -78,7 +81,7 @@ export interface JourneySearchResponse {
 
 export interface Reservation {
   id: string;
-  status: 'confirmed' | 'cancelled';
+  status: 'confirmed' | 'partially_cancelled' | 'cancelled';
   passengerCount: number;
   totalFare: string;
   createdAt: string;
@@ -99,7 +102,11 @@ export interface Reservation {
     to: string;
     travelClass: 'first' | 'second' | 'third';
     farePerSeat: string;
-    seats: Array<{ bookingId: string; coachNumber: string; seatNumber: string }>;
+    status: 'confirmed' | 'cancelled';
+    tripStatus: 'scheduled' | 'departed' | 'cancelled';
+    cancelledAt: string | null;
+    cancellationSource: 'passenger' | 'trip' | null;
+    seats: Array<{ bookingId: string; ticketCode: string; coachNumber: string; seatNumber: string }>;
   }>;
 }
 
@@ -125,6 +132,7 @@ export interface Booking {
   destinationName: string;
   originIdx: number;
   destinationIdx: number;
+  ticketCode: string;
 }
 
 export interface OccupancyRow {
@@ -166,6 +174,37 @@ export interface AdminSummary {
   scheduledTripCount: number;
   passengerCount: number;
   confirmedBookingCount: number;
+}
+
+
+export interface TicketVerification {
+  valid: true;
+  ticketCode: string;
+  verificationMethod: 'signed_qr' | 'ticket_code';
+  bookingId: string;
+  reservationId: string | null;
+  passenger: { name: string; email: string };
+  seat: { coachNumber: string; seatNumber: string; travelClass: string };
+  journey: {
+    tripId: string;
+    trainName: string;
+    serviceCode: string | null;
+    from: string;
+    to: string;
+    departureAt: string;
+    bookingStatus: 'confirmed' | 'cancelled';
+    tripStatus: 'scheduled' | 'departed' | 'cancelled';
+    cancellationSource: 'passenger' | 'trip' | null;
+    cancelledAt: string | null;
+  };
+  refund: {
+    policy: 'not_applicable' | 'passenger_cancellation' | 'railway_cancellation';
+    percentage: number;
+    fare: string;
+    eligibleAmount: string;
+    automaticRefundProcessed: false;
+    note: string;
+  };
 }
 
 export interface AuditLog {
@@ -238,6 +277,9 @@ export const createReservation = (input: {
 
 export const listReservations = () => apiRequest<Reservation[]>('/reservations/me');
 
+export const cancelReservationJourney = (reservationId: string, tripId: string) =>
+  apiRequest<Reservation>(`/reservations/${reservationId}/trips/${tripId}`, { method: 'DELETE' });
+
 export const cancelReservation = (reservationId: string) =>
   apiRequest<Reservation>(`/reservations/${reservationId}`, { method: 'DELETE' });
 
@@ -287,6 +329,12 @@ export const getRevenue = (input: {
 };
 
 export const getAdminSummary = () => apiRequest<AdminSummary>('/admin/summary');
+
+export const verifyTicket = (scannedValue: string) =>
+  apiRequest<TicketVerification>('/admin/tickets/verify', {
+    method: 'POST',
+    body: { scannedValue },
+  });
 
 export const getAuditLogs = (limit = 30) =>
   apiRequest<AuditLog[]>(`/admin/audit-logs?limit=${limit}`);

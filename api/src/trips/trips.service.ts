@@ -11,6 +11,8 @@ import { randomUUID } from 'crypto';
 import { DB, Database, PG_POOL } from '../db/db.module';
 import { routes, trips } from '../db/schema';
 import { FareService, TravelClass } from '../fare/fare.service';
+import { NotificationOutboxService } from '../email/notification-outbox.service';
+import { TicketEmailSeat, TripCancellationEmailPayload } from '../email/email.service';
 
 export interface SeatAvailability {
   seatId: number;
@@ -55,7 +57,10 @@ export interface CancelTripResult {
   departureAt: string;
   arrivalAt: string;
   cancelledReservations: number;
+  fullyCancelledReservations: number;
+  partiallyCancelledReservations: number;
   cancelledBookings: number;
+  cancellationEmailsQueued: number;
 }
 
 @Injectable()
@@ -64,6 +69,7 @@ export class TripsService {
     @Inject(DB) private readonly db: Database,
     @Inject(PG_POOL) private readonly pool: Pool,
     private readonly fareService: FareService,
+    private readonly outbox: NotificationOutboxService,
   ) {}
 
   async listTrips(routeId?: number) {
@@ -187,6 +193,7 @@ export class TripsService {
 
   async cancelTrip(tripId: string): Promise<CancelTripResult> {
     const client = await this.pool.connect();
+    let notificationsQueued = 0;
     try {
       await client.query('BEGIN');
       const tripResult = await client.query(
@@ -229,48 +236,162 @@ export class TripsService {
         throw new BadRequestException('A trip cannot be cancelled after its departure time');
       }
 
-      const affectedReservations = await client.query<{ reservation_id: string }>(
-        `SELECT DISTINCT reservation_id
-         FROM bookings
-         WHERE trip_id = $1
-           AND status = 'confirmed'
-           AND reservation_id IS NOT NULL
-         ORDER BY reservation_id`,
+      const affectedRows = await client.query<{
+        booking_id: string;
+        reservation_id: string | null;
+        recipient_email: string;
+        ticket_code: string;
+        coach_number: string;
+        seat_number: string;
+        from_name: string;
+        to_name: string;
+        passenger_departure_at: Date | string;
+      }>(
+        `SELECT
+           b.id AS booking_id,
+           b.reservation_id,
+           u.email AS recipient_email,
+           b.ticket_code,
+           c.coach_number,
+           s.seat_number,
+           origin_station.name AS from_name,
+           destination_station.name AS to_name,
+           origin_stop.scheduled_departure AS passenger_departure_at
+         FROM bookings b
+         JOIN users u ON u.id = b.passenger_id
+         JOIN seats s ON s.id = b.seat_id
+         JOIN coaches c ON c.id = s.coach_id AND c.type = 'reserved'
+         JOIN trips booked_trip ON booked_trip.id = b.trip_id
+         JOIN stations origin_station
+           ON origin_station.route_id = booked_trip.route_id
+          AND origin_station.sequence_index = b.origin_sequence_index
+         JOIN stations destination_station
+           ON destination_station.route_id = booked_trip.route_id
+          AND destination_station.sequence_index = b.destination_sequence_index
+         JOIN trip_stop_times origin_stop
+           ON origin_stop.trip_id = booked_trip.id
+          AND origin_stop.station_id = origin_station.id
+         WHERE b.trip_id = $1
+           AND b.status = 'confirmed'
+         ORDER BY b.reservation_id NULLS LAST, b.passenger_id, b.id`,
         [tripId],
       );
-      const reservationIds = affectedReservations.rows.map((row) => row.reservation_id);
 
-      const cancelledBookings = reservationIds.length > 0
-        ? await client.query(
-            `UPDATE bookings
-             SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, now())
-             WHERE status = 'confirmed'
-               AND (trip_id = $1 OR reservation_id = ANY($2::uuid[]))`,
-            [tripId, reservationIds],
-          )
-        : await client.query(
-            `UPDATE bookings
-             SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, now())
-             WHERE trip_id = $1 AND status = 'confirmed'`,
-            [tripId],
-          );
+      const notificationGroups = new Map<
+        string,
+        {
+          recipientEmail: string;
+          notificationKey: string;
+          payload: TripCancellationEmailPayload;
+        }
+      >();
+      for (const row of affectedRows.rows) {
+        const notificationKey = row.reservation_id ?? `booking-${row.booking_id}`;
+        const groupKey = [
+          notificationKey,
+          row.from_name,
+          row.to_name,
+          new Date(row.passenger_departure_at).toISOString(),
+        ].join(':');
+        let group = notificationGroups.get(groupKey);
+        if (!group) {
+          group = {
+            recipientEmail: row.recipient_email,
+            notificationKey,
+            payload: {
+              tripId,
+              reservationId: row.reservation_id,
+              trainName: trip.train_name,
+              date: trip.departure_date,
+              departureAt: new Date(row.passenger_departure_at).toISOString(),
+              from: row.from_name,
+              to: row.to_name,
+              seats: [],
+            },
+          };
+          notificationGroups.set(groupKey, group);
+        }
+        const seat: TicketEmailSeat = {
+          bookingId: row.booking_id,
+          ticketCode: row.ticket_code,
+          coachNumber: row.coach_number,
+          seatNumber: row.seat_number,
+        };
+        group.payload.seats.push(seat);
+      }
 
+      for (const group of notificationGroups.values()) {
+        await this.outbox.queueTripCancellation(
+          client,
+          group.recipientEmail,
+          group.notificationKey,
+          group.payload,
+        );
+        notificationsQueued++;
+      }
+
+      const reservationIds = Array.from(
+        new Set(
+          affectedRows.rows
+            .map((row) => row.reservation_id)
+            .filter((value): value is string => value !== null),
+        ),
+      );
+
+      const cancelledBookings = await client.query(
+        `UPDATE bookings
+         SET status = 'cancelled',
+             cancelled_at = COALESCE(cancelled_at, now()),
+             cancellation_source = 'trip'
+         WHERE trip_id = $1 AND status = 'confirmed'`,
+        [tripId],
+      );
+
+      let fullyCancelledReservations = 0;
+      let partiallyCancelledReservations = 0;
       if (reservationIds.length > 0) {
-        await client.query(
-          `UPDATE reservations
-           SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, now())
-           WHERE id = ANY($1::uuid[]) AND status = 'confirmed'`,
+        const reservationUpdates = await client.query<{ status: string }>(
+          `UPDATE reservations r
+           SET status = CASE
+                 WHEN EXISTS (
+                   SELECT 1 FROM bookings remaining
+                   WHERE remaining.reservation_id = r.id
+                     AND remaining.status = 'confirmed'
+                 ) THEN 'partially_cancelled'
+                 ELSE 'cancelled'
+               END,
+               cancelled_at = CASE
+                 WHEN EXISTS (
+                   SELECT 1 FROM bookings remaining
+                   WHERE remaining.reservation_id = r.id
+                     AND remaining.status = 'confirmed'
+                 ) THEN NULL
+                 ELSE COALESCE(r.cancelled_at, now())
+               END
+           WHERE r.id = ANY($1::uuid[])
+           RETURNING status`,
           [reservationIds],
         );
+        fullyCancelledReservations = reservationUpdates.rows.filter(
+          (row) => row.status === 'cancelled',
+        ).length;
+        partiallyCancelledReservations = reservationUpdates.rows.filter(
+          (row) => row.status === 'partially_cancelled',
+        ).length;
       }
+
       await client.query(`UPDATE trips SET status = 'cancelled' WHERE id = $1`, [tripId]);
       await client.query('COMMIT');
+      this.outbox.kick();
 
       return {
         ...this.mapTripRow({ ...trip, status: 'cancelled' }),
         status: 'cancelled',
         cancelledReservations: reservationIds.length,
+        fullyCancelledReservations,
+        partiallyCancelledReservations,
         cancelledBookings: cancelledBookings.rowCount ?? 0,
+        cancellationEmailsQueued: notificationsQueued,
       };
     } catch (error) {
       await client.query('ROLLBACK');

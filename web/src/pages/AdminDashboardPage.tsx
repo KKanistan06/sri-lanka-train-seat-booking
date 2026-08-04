@@ -26,6 +26,8 @@ export function AdminDashboardPage() {
   const [scheduleMessage, setScheduleMessage] = useState<string | null>(null);
   const [revenuePage, setRevenuePage] = useState(1);
   const [revenuePageSize, setRevenuePageSize] = useState(10);
+  const [ticketValue, setTicketValue] = useState('');
+  const [ticketMessage, setTicketMessage] = useState<string | null>(null);
 
   const routesQuery = useQuery({ queryKey: ['routes'], queryFn: api.listRoutes });
   const summaryQuery = useQuery({ queryKey: ['admin-summary'], queryFn: api.getAdminSummary });
@@ -81,7 +83,7 @@ export function AdminDashboardPage() {
     mutationFn: (selectedTripId: string) => api.cancelTrip(selectedTripId),
     onSuccess: async (result) => {
       setScheduleMessage(
-        `Trip cancelled. ${result.cancelledReservations} reservation(s) and ${result.cancelledBookings} seat booking(s) were cancelled.`,
+        `Trip cancelled. ${result.cancelledBookings} reserved seat ticket(s) were cancelled, ${result.partiallyCancelledReservations} reservation(s) kept another journey active, and ${result.cancellationEmailsQueued} passenger email(s) were queued.`,
       );
       if (tripId === result.id) setTripId('');
       await Promise.all([
@@ -96,6 +98,13 @@ export function AdminDashboardPage() {
     onError: (error) => {
       setScheduleMessage(error instanceof ApiError ? error.message : 'Unable to cancel trip.');
     },
+  });
+
+  const ticketVerificationMutation = useMutation({
+    mutationFn: () => api.verifyTicket(ticketValue),
+    onSuccess: () => setTicketMessage(null),
+    onError: (error) =>
+      setTicketMessage(error instanceof ApiError ? error.message : 'Unable to verify ticket.'),
   });
 
   const occupancyByCoach = useMemo(() => {
@@ -127,7 +136,7 @@ export function AdminDashboardPage() {
 
   const requestTripCancellation = (trip: api.Trip) => {
     const confirmed = window.confirm(
-      `Cancel ${trip.trainName} from ${trip.serviceFrom} to ${trip.serviceTo} on ${formatScheduleDateTime(trip.departureAt)}?\n\nThis removes the train from passenger search and cancels every affected reservation. This action cannot be undone.`,
+      `Cancel only ${trip.trainName} from ${trip.serviceFrom} to ${trip.serviceTo} on ${formatScheduleDateTime(trip.departureAt)}?\n\nOnly reserved-seat tickets on this scheduled train will be cancelled and emailed. A separately scheduled return train remains active. This action cannot be undone.`,
     );
     if (!confirmed) return;
     setScheduleMessage(null);
@@ -451,6 +460,61 @@ export function AdminDashboardPage() {
               >
                 Next
               </button>
+            </div>
+          </div>
+        )}
+      </section>
+
+      <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+        <div>
+          <h2 className="font-medium text-slate-800">Ticket verification and refund lookup</h2>
+          <p className="text-sm text-slate-500 mt-1">
+            Scan or paste the signed QR value from a reserved-seat ticket. Verification identifies one physical seat booking and calculates refund eligibility without claiming that money was automatically returned.
+          </p>
+        </div>
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            setTicketMessage(null);
+            if (ticketValue.trim()) ticketVerificationMutation.mutate();
+          }}
+          className="flex flex-col sm:flex-row gap-3"
+        >
+          <input
+            value={ticketValue}
+            onChange={(event) => setTicketValue(event.target.value)}
+            required
+            placeholder="Scan signed QR or enter ticket UUID"
+            className={`${fieldClass} flex-1 font-mono`}
+          />
+          <button
+            type="submit"
+            disabled={ticketVerificationMutation.isPending}
+            className="rounded-md bg-rail-600 px-4 py-2 text-sm font-medium text-white hover:bg-rail-500 disabled:opacity-50"
+          >
+            {ticketVerificationMutation.isPending ? 'Verifying…' : 'Verify ticket'}
+          </button>
+        </form>
+        {ticketMessage && <p className="text-sm text-red-600">{ticketMessage}</p>}
+        {ticketVerificationMutation.data && (
+          <div className="rounded-md border border-slate-200 p-4 text-sm space-y-2">
+            <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+              <p className="font-medium text-slate-800">Valid reserved-seat ticket</p>
+              <span className={ticketVerificationMutation.data.journey.bookingStatus === 'confirmed'
+                ? 'inline-flex self-start rounded-full bg-emerald-50 px-2 py-1 text-xs font-medium text-emerald-700'
+                : 'inline-flex self-start rounded-full bg-red-50 px-2 py-1 text-xs font-medium text-red-700'}>
+                {ticketVerificationMutation.data.journey.bookingStatus}
+              </span>
+            </div>
+            <p><strong>Passenger:</strong> {ticketVerificationMutation.data.passenger.name} · {ticketVerificationMutation.data.passenger.email}</p>
+            <p><strong>Journey:</strong> {ticketVerificationMutation.data.journey.trainName} · {ticketVerificationMutation.data.journey.from} to {ticketVerificationMutation.data.journey.to}</p>
+            <p><strong>Departure:</strong> {formatScheduleDateTime(ticketVerificationMutation.data.journey.departureAt)}</p>
+            <p><strong>Seat:</strong> {ticketVerificationMutation.data.seat.coachNumber}-{ticketVerificationMutation.data.seat.seatNumber} · {ticketVerificationMutation.data.seat.travelClass} class</p>
+            <p><strong>Ticket:</strong> <span className="font-mono break-all">{ticketVerificationMutation.data.ticketCode}</span></p>
+            <p><strong>Verified using:</strong> {ticketVerificationMutation.data.verificationMethod === 'signed_qr' ? 'signed QR payload' : 'unique ticket code'}</p>
+            <div className="border-t border-slate-100 pt-2">
+              <p><strong>Refund eligibility:</strong> {ticketVerificationMutation.data.refund.percentage}% · LKR {ticketVerificationMutation.data.refund.eligibleAmount}</p>
+              <p className="text-xs text-slate-500 mt-1">{ticketVerificationMutation.data.refund.note}</p>
             </div>
           </div>
         )}

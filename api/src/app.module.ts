@@ -15,6 +15,7 @@ import { validateEnvironment } from './config/environment';
 import { AuditModule } from './audit/audit.module';
 import { EmailModule } from './email/email.module';
 import { ProfileModule } from './profile/profile.module';
+import { TicketsModule } from './tickets/tickets.module';
 
 @Module({
   imports: [
@@ -23,6 +24,7 @@ import { ProfileModule } from './profile/profile.module';
     // endpoints (auth, bookings) override this with tighter per-route limits.
     DbModule,
     AuditModule,
+    TicketsModule,
     EmailModule,
     HealthModule,
     AuthModule,

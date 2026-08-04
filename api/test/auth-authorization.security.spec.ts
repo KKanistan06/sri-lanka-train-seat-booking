@@ -25,6 +25,11 @@ describe('Authentication and role isolation', () => {
       mode: 'smtp' as const,
       providerMessageId: 'test-booking',
     }),
+    sendTripCancellation: async () => ({
+      status: 'accepted' as const,
+      mode: 'smtp' as const,
+      providerMessageId: 'test-cancellation',
+    }),
   };
 
   function testEmail(prefix: string): string {
@@ -152,6 +157,14 @@ describe('Authentication and role isolation', () => {
     await request(app.getHttpServer())
       .get('/admin/summary')
       .set('Authorization', `Bearer ${passengerToken}`)
+      .expect(403);
+  });
+
+  it('rejects passengers from the administrator ticket-verification endpoint', async () => {
+    await request(app.getHttpServer())
+      .post('/admin/tickets/verify')
+      .set('Authorization', `Bearer ${passengerToken}`)
+      .send({ scannedValue: randomUUID() })
       .expect(403);
   });
 

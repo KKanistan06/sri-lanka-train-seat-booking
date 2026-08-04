@@ -81,7 +81,10 @@ export class TripsController {
         trainName: result.trainName,
         departureDate: result.departureDate,
         cancelledReservations: result.cancelledReservations,
+        fullyCancelledReservations: result.fullyCancelledReservations,
+        partiallyCancelledReservations: result.partiallyCancelledReservations,
         cancelledBookings: result.cancelledBookings,
+        cancellationEmailsQueued: result.cancellationEmailsQueued,
       },
     });
     return result;

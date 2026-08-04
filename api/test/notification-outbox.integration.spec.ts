@@ -15,7 +15,10 @@ const payload = (reservationId: string) => ({
       from: 'Colombo Fort',
       to: 'Badulla',
       travelClass: 'second',
-      seats: ['R2-1', 'R2-2'],
+      seats: [
+        { bookingId: '11111111-1111-4111-8111-111111111111', ticketCode: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', coachNumber: 'R2', seatNumber: '1' },
+        { bookingId: '22222222-2222-4222-8222-222222222222', ticketCode: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', coachNumber: 'R2', seatNumber: '2' },
+      ],
     },
   ],
 });
@@ -39,7 +42,7 @@ describe('Notification outbox delivery state', () => {
   });
 
   function createOutbox(sendBookingConfirmation: jest.Mock) {
-    const email = { sendBookingConfirmation } as unknown as EmailService;
+    const email = { sendBookingConfirmation, sendTripCancellation: jest.fn() } as unknown as EmailService;
     const config = new ConfigService({
       EMAIL_DELIVERY_ENABLED: 'true',
       EMAIL_DELIVERY_MODE: 'smtp',

@@ -78,13 +78,18 @@ describe('Bookings concurrency (GiST exclusion constraint)', () => {
       await client.query('BEGIN');
       if (createdUserIds.length > 0) {
         await client.query(
-          `DELETE FROM notification_outbox
-           WHERE message_key IN (
+          `DELETE FROM notification_outbox outbox
+           WHERE outbox.message_key IN (
              SELECT 'booking:' || id::text
              FROM reservations
              WHERE passenger_id = ANY($1::uuid[])
-           )`,
-          [createdUserIds],
+           )
+              OR EXISTS (
+                SELECT 1 FROM trips t
+                WHERE t.route_id = ANY($2::int[])
+                  AND outbox.message_key LIKE 'trip-cancel:' || t.id::text || ':%'
+              )`,
+          [createdUserIds, createdRouteIds],
         );
         await client.query(
           `DELETE FROM bookings
@@ -434,52 +439,106 @@ describe('Bookings concurrency (GiST exclusion constraint)', () => {
   });
 
 
-  it('lets an administrator cancel a future train and atomically release affected reservations', async () => {
-    const { seatId, tripId } = await createFixture();
+  it('cancels only the selected scheduled train and leaves the return schedule active', async () => {
+    const { seatId, tripId: outboundTripId, routeId } = await createFixture();
+    const returnTripId = await createReverseTrip(routeId);
     const reservation = await request(app.getHttpServer())
       .post('/reservations')
       .set('Authorization', `Bearer ${tokenA}`)
       .send({
         passengerCount: 1,
         idempotencyKey: randomUUID(),
-        journeys: [{ tripId, origin: 0, destination: 2, seatIds: [seatId] }],
+        journeys: [
+          { tripId: outboundTripId, origin: 0, destination: 2, seatIds: [seatId] },
+          { tripId: returnTripId, origin: 2, destination: 0, seatIds: [seatId] },
+        ],
       })
       .expect(201);
 
     const cancelled = await request(app.getHttpServer())
-      .patch(`/trips/${tripId}/cancel`)
+      .patch(`/trips/${outboundTripId}/cancel`)
       .set('Authorization', `Bearer ${adminToken}`)
       .expect(200);
 
     expect(cancelled.body).toMatchObject({
-      id: tripId,
+      id: outboundTripId,
       status: 'cancelled',
       cancelledReservations: 1,
+      fullyCancelledReservations: 0,
+      partiallyCancelledReservations: 1,
       cancelledBookings: 1,
+      cancellationEmailsQueued: 1,
     });
 
     const databaseState = await pool.query(
-      `SELECT
-         t.status AS trip_status,
-         r.status AS reservation_status,
-         b.status AS booking_status
-       FROM trips t
-       JOIN bookings b ON b.trip_id = t.id
+      `SELECT t.id AS trip_id, t.status AS trip_status,
+              r.status AS reservation_status, b.status AS booking_status,
+              b.cancellation_source
+       FROM bookings b
+       JOIN trips t ON t.id = b.trip_id
        JOIN reservations r ON r.id = b.reservation_id
-       WHERE t.id = $1 AND r.id = $2`,
-      [tripId, reservation.body.id],
+       WHERE r.id = $1
+       ORDER BY t.id`,
+      [reservation.body.id],
     );
-    expect(databaseState.rows[0]).toEqual({
+    const outbound = databaseState.rows.find((row) => row.trip_id === outboundTripId);
+    const returning = databaseState.rows.find((row) => row.trip_id === returnTripId);
+    expect(outbound).toMatchObject({
       trip_status: 'cancelled',
-      reservation_status: 'cancelled',
+      reservation_status: 'partially_cancelled',
       booking_status: 'cancelled',
+      cancellation_source: 'trip',
+    });
+    expect(returning).toMatchObject({
+      trip_status: 'scheduled',
+      reservation_status: 'partially_cancelled',
+      booking_status: 'confirmed',
+      cancellation_source: null,
+    });
+
+    const cancellationEmail = await pool.query(
+      `SELECT message_type, payload FROM notification_outbox
+       WHERE message_key = $1`,
+      [`trip-cancel:${outboundTripId}:${reservation.body.id}`],
+    );
+    expect(cancellationEmail.rows[0]).toMatchObject({
+      message_type: 'trip_cancellation',
+      payload: expect.objectContaining({ tripId: outboundTripId, reservationId: reservation.body.id }),
     });
 
     await request(app.getHttpServer())
-      .post(`/trips/${tripId}/bookings`)
+      .post(`/trips/${outboundTripId}/bookings`)
       .set('Authorization', `Bearer ${tokenB}`)
       .send({ seatId, origin: 0, destination: 2, idempotencyKey: randomUUID() })
       .expect(400);
+  });
+
+  it('lets a passenger cancel one journey without cancelling the separate return schedule', async () => {
+    const { seatId, tripId: outboundTripId, routeId } = await createFixture();
+    const returnTripId = await createReverseTrip(routeId);
+    const reservation = await request(app.getHttpServer())
+      .post('/reservations')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({
+        passengerCount: 1,
+        idempotencyKey: randomUUID(),
+        journeys: [
+          { tripId: outboundTripId, origin: 0, destination: 2, seatIds: [seatId] },
+          { tripId: returnTripId, origin: 2, destination: 0, seatIds: [seatId] },
+        ],
+      })
+      .expect(201);
+
+    const cancelled = await request(app.getHttpServer())
+      .delete(`/reservations/${reservation.body.id}/trips/${outboundTripId}`)
+      .set('Authorization', `Bearer ${tokenA}`)
+      .expect(200);
+
+    expect(cancelled.body.status).toBe('partially_cancelled');
+    expect(cancelled.body.journeys.find((journey: any) => journey.tripId === outboundTripId))
+      .toMatchObject({ status: 'cancelled', cancellationSource: 'passenger' });
+    expect(cancelled.body.journeys.find((journey: any) => journey.tripId === returnTripId))
+      .toMatchObject({ status: 'confirmed', tripStatus: 'scheduled' });
   });
 
   it('commits outbound and return seats together or rolls back the complete reservation', async () => {

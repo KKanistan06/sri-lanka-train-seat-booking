@@ -35,6 +35,7 @@ export interface BookingRecord {
   destinationName: string;
   originIdx: number;
   destinationIdx: number;
+  ticketCode: string;
 }
 
 interface TripContext {
@@ -128,15 +129,17 @@ export class BookingsService {
         const lowerIndex = Math.min(journey.origin, journey.destination);
         const upperIndex = Math.max(journey.origin, journey.destination);
 
+        const emailSeats: BookingEmailJourney['seats'] = [];
         for (let seatIndex = 0; seatIndex < selectedSeats.length; seatIndex++) {
           const seat = selectedSeats[seatIndex];
-          await client.query(
+          const insertedBooking = await client.query<{ id: string; ticket_code: string }>(
             `INSERT INTO bookings (
                trip_id, seat_id, passenger_id, reservation_id, leg, fare,
                idempotency_key, origin_sequence_index, destination_sequence_index
              ) VALUES (
                $1, $2, $3, $4, int4range($5, $6), $7, $8, $9, $10
-             )`,
+             )
+             RETURNING id, ticket_code`,
             [
               journey.tripId,
               seat.id,
@@ -150,6 +153,12 @@ export class BookingsService {
               journey.destination,
             ],
           );
+          emailSeats.push({
+            bookingId: insertedBooking.rows[0].id,
+            ticketCode: insertedBooking.rows[0].ticket_code,
+            coachNumber: seat.coach_number,
+            seatNumber: seat.seat_number,
+          });
         }
         totalFare += farePerSeat * selectedSeats.length;
         emailJourneys.push({
@@ -158,7 +167,7 @@ export class BookingsService {
           from: context.from,
           to: context.to,
           travelClass,
-          seats: selectedSeats.map((seat) => `${seat.coach_number}-${seat.seat_number}`),
+          seats: emailSeats,
         });
       }
 
@@ -232,7 +241,7 @@ export class BookingsService {
       await client.query('BEGIN');
       const reservationResult = await client.query<{
         passenger_id: string;
-        status: 'confirmed' | 'cancelled';
+        status: 'confirmed' | 'partially_cancelled' | 'cancelled';
       }>(
         `SELECT passenger_id, status
          FROM reservations
@@ -257,7 +266,7 @@ export class BookingsService {
             AND origin_station.sequence_index = b.origin_sequence_index
            JOIN trip_stop_times origin_stop
              ON origin_stop.trip_id = t.id AND origin_stop.station_id = origin_station.id
-           WHERE b.reservation_id = $1`,
+           WHERE b.reservation_id = $1 AND b.status = 'confirmed'`,
           [reservationId],
         );
         const firstDeparture = departureResult.rows[0]?.first_departure;
@@ -274,12 +283,89 @@ export class BookingsService {
           [reservationId],
         );
         await client.query(
-          `UPDATE bookings SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, now())
+          `UPDATE bookings
+           SET status = 'cancelled',
+               cancelled_at = COALESCE(cancelled_at, now()),
+               cancellation_source = COALESCE(cancellation_source, 'passenger')
            WHERE reservation_id = $1 AND status = 'confirmed'`,
           [reservationId],
         );
         await client.query('COMMIT');
       }
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+    return this.getReservationByIdOrThrow(reservationId);
+  }
+
+  async cancelReservationJourney(
+    reservationId: string,
+    tripId: string,
+    requester: AuthenticatedUser,
+  ) {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const reservationResult = await client.query<{ passenger_id: string; status: string }>(
+        `SELECT passenger_id, status FROM reservations WHERE id = $1 FOR UPDATE`,
+        [reservationId],
+      );
+      const reservation = reservationResult.rows[0];
+      if (!reservation) throw new NotFoundException(`Reservation ${reservationId} not found`);
+      if (reservation.passenger_id !== requester.id) {
+        throw new ForbiddenException('You can only cancel your own reservation journeys');
+      }
+
+      const journeyResult = await client.query<{ departure_at: Date | string; active_count: string }>(
+        `SELECT MIN(origin_stop.scheduled_departure) AS departure_at, COUNT(*) AS active_count
+         FROM bookings b
+         JOIN trips t ON t.id = b.trip_id
+         JOIN stations origin_station
+           ON origin_station.route_id = t.route_id
+          AND origin_station.sequence_index = b.origin_sequence_index
+         JOIN trip_stop_times origin_stop
+           ON origin_stop.trip_id = t.id AND origin_stop.station_id = origin_station.id
+         WHERE b.reservation_id = $1 AND b.trip_id = $2 AND b.status = 'confirmed'`,
+        [reservationId, tripId],
+      );
+      const journey = journeyResult.rows[0];
+      if (!journey?.departure_at || Number(journey.active_count) === 0) {
+        throw new BadRequestException('This reservation journey is already cancelled or does not exist');
+      }
+      if (new Date(journey.departure_at).getTime() <= Date.now()) {
+        throw new BadRequestException('Past or already-started journeys cannot be cancelled');
+      }
+
+      await client.query(
+        `UPDATE bookings
+         SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, now()),
+             cancellation_source = 'passenger'
+         WHERE reservation_id = $1 AND trip_id = $2 AND status = 'confirmed'`,
+        [reservationId, tripId],
+      );
+      await client.query(
+        `UPDATE reservations r
+         SET status = CASE
+               WHEN EXISTS (
+                 SELECT 1 FROM bookings remaining
+                 WHERE remaining.reservation_id = r.id AND remaining.status = 'confirmed'
+               ) THEN 'partially_cancelled'
+               ELSE 'cancelled'
+             END,
+             cancelled_at = CASE
+               WHEN EXISTS (
+                 SELECT 1 FROM bookings remaining
+                 WHERE remaining.reservation_id = r.id AND remaining.status = 'confirmed'
+               ) THEN NULL
+               ELSE COALESCE(r.cancelled_at, now())
+             END
+         WHERE r.id = $1`,
+        [reservationId],
+      );
+      await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK');
       throw error;
@@ -304,7 +390,8 @@ export class BookingsService {
       return this.getBookingByIdOrThrow(bookingId);
     }
     await this.pool.query(
-      `UPDATE bookings SET status = 'cancelled', cancelled_at = now()
+      `UPDATE bookings
+       SET status = 'cancelled', cancelled_at = now(), cancellation_source = 'passenger'
        WHERE id = $1 AND status = 'confirmed'`,
       [bookingId],
     );
@@ -443,8 +530,9 @@ export class BookingsService {
       `SELECT
          r.id AS reservation_id, r.status AS reservation_status,
          r.passenger_count, r.total_fare, r.created_at, r.cancelled_at,
-         b.id AS booking_id, b.trip_id, b.fare,
-         t.train_name, t.departure_date,
+         b.id AS booking_id, b.trip_id, b.fare, b.status AS booking_status,
+         b.cancelled_at AS booking_cancelled_at, b.cancellation_source, b.ticket_code,
+         t.train_name, t.departure_date, t.status AS trip_status,
          c.travel_class, c.coach_number, s.seat_number,
          origin_station.name AS origin_name,
          destination_station.name AS destination_name,
@@ -486,12 +574,17 @@ export class BookingsService {
           to: row.destination_name,
           travelClass: row.travel_class,
           farePerSeat: row.fare,
+          status: row.booking_status,
+          tripStatus: row.trip_status,
+          cancelledAt: row.booking_cancelled_at,
+          cancellationSource: row.cancellation_source,
           seats: [],
         };
         journeyMap.set(row.trip_id, journey);
       }
       journey.seats.push({
         bookingId: row.booking_id,
+        ticketCode: row.ticket_code,
         coachNumber: row.coach_number,
         seatNumber: row.seat_number,
       });
@@ -532,6 +625,7 @@ export class BookingsService {
     return `
       SELECT
         b.id, b.fare, b.status, b.created_at, b.cancelled_at, b.passenger_id,
+        b.ticket_code,
         t.departure_date,
         s.seat_number, c.coach_number,
         os.name AS origin_name, ds.name AS destination_name,
@@ -562,6 +656,7 @@ export class BookingsService {
       destinationName: row.destination_name,
       originIdx: row.origin_idx,
       destinationIdx: row.destination_idx,
+      ticketCode: row.ticket_code,
     };
   }
 }

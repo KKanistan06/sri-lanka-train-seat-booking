@@ -23,7 +23,7 @@ describe('AdminService train-wise revenue', () => {
           },
         ],
       });
-    const service = new AdminService({ query } as any);
+    const service = new AdminService({ query } as any, {} as any);
 
     const result = await service.getRevenue({ page: 2, pageSize: 5, routeId: 4 });
 
@@ -48,5 +48,55 @@ describe('AdminService train-wise revenue', () => {
       expect.stringContaining('LIMIT $4 OFFSET $5'),
       [4, null, null, 5, 5],
     );
+  });
+});
+
+describe('AdminService ticket verification', () => {
+  it('uses a cancelled reserved-seat ticket as a refund reference without claiming payment was returned', async () => {
+    const query = jest.fn().mockResolvedValue({
+      rows: [{
+        booking_id: '11111111-1111-4111-8111-111111111111',
+        reservation_id: '22222222-2222-4222-8222-222222222222',
+        ticket_code: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        booking_status: 'cancelled',
+        fare: '1200.00',
+        cancelled_at: '2026-08-01T00:00:00.000Z',
+        cancellation_source: 'trip',
+        email: 'passenger@example.com',
+        first_name: 'Test',
+        last_name: 'Passenger',
+        coach_number: 'R2',
+        travel_class: 'second',
+        seat_number: '1',
+        trip_id: '33333333-3333-4333-8333-333333333333',
+        train_name: 'Udarata Menike',
+        service_code: '1005',
+        trip_status: 'cancelled',
+        from_name: 'Colombo Fort',
+        to_name: 'Kandy',
+        departure_at: '2026-08-10T02:00:00.000Z',
+      }],
+    });
+    const tickets = {
+      resolve: jest.fn().mockReturnValue({
+        ticketCode: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        method: 'signed_qr',
+      }),
+    };
+    const service = new AdminService({ query } as any, tickets as any);
+
+    const result = await service.verifyTicket('signed-ticket-value');
+
+    expect(result).toMatchObject({
+      valid: true,
+      verificationMethod: 'signed_qr',
+      journey: { bookingStatus: 'cancelled', cancellationSource: 'trip' },
+      refund: {
+        policy: 'railway_cancellation',
+        percentage: 100,
+        eligibleAmount: '1200.00',
+        automaticRefundProcessed: false,
+      },
+    });
   });
 });

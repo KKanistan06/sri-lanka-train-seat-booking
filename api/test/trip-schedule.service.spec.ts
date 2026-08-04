@@ -18,7 +18,7 @@ describe('TripsService schedule management', () => {
         },
       ],
     });
-    const service = new TripsService({} as any, { query } as any, {} as any);
+    const service = new TripsService({} as any, { query } as any, {} as any, {} as any);
 
     const result = await service.listTrips(4);
 
@@ -39,54 +39,60 @@ describe('TripsService schedule management', () => {
     expect(query).toHaveBeenCalledWith(expect.stringContaining('origin_stop.stop_order = 0'), [4]);
   });
 
-  it('cancels a future schedule and every reservation affected by that trip', async () => {
+  it('cancels only the selected schedule and queues reserved-passenger notifications', async () => {
     const tripId = 'a6676f70-69d0-4c8b-a7f9-a0dd208198eb';
     const reservationId = '2e006796-0417-4afd-844c-17f141089b90';
     const query = jest
       .fn()
-      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] }) // BEGIN
       .mockResolvedValueOnce({
-        rows: [
-          {
-            id: tripId,
-            route_id: 4,
-            departure_date: '2099-08-10',
-            status: 'scheduled',
-            train_name: 'Yal Devi',
-            service_code: '4077',
-            service_from: 'Colombo Fort',
-            service_to: 'Kankesanthurai',
-            departure_at: '2099-08-10T00:15:00.000Z',
-            arrival_at: '2099-08-10T08:42:00.000Z',
-          },
-        ],
+        rows: [{
+          id: tripId, route_id: 4, departure_date: '2099-08-10', status: 'scheduled',
+          train_name: 'Yal Devi', service_code: '4077', service_from: 'Colombo Fort',
+          service_to: 'Kankesanthurai', departure_at: '2099-08-10T00:15:00.000Z',
+          arrival_at: '2099-08-10T08:42:00.000Z',
+        }],
       })
-      .mockResolvedValueOnce({ rows: [{ reservation_id: reservationId }] })
-      .mockResolvedValueOnce({ rows: [], rowCount: 3 })
-      .mockResolvedValueOnce({ rows: [], rowCount: 1 })
-      .mockResolvedValueOnce({ rows: [], rowCount: 1 })
-      .mockResolvedValueOnce({ rows: [] });
+      .mockResolvedValueOnce({
+        rows: [{
+          booking_id: '11111111-1111-4111-8111-111111111111',
+          reservation_id: reservationId, recipient_email: 'passenger@example.com',
+          ticket_code: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', coach_number: 'R2',
+          seat_number: '1', from_name: 'Colombo Fort', to_name: 'Kandy',
+          passenger_departure_at: '2099-08-10T00:15:00.000Z',
+        }],
+      })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 }) // booking update
+      .mockResolvedValueOnce({ rows: [{ status: 'partially_cancelled' }] })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 }) // trip update
+      .mockResolvedValueOnce({ rows: [] }); // COMMIT
     const release = jest.fn();
     const pool = { connect: jest.fn().mockResolvedValue({ query, release }) };
-    const service = new TripsService({} as any, pool as any, {} as any);
+    const outbox = { queueTripCancellation: jest.fn(), kick: jest.fn() };
+    const service = new TripsService({} as any, pool as any, {} as any, outbox as any);
 
     const result = await service.cancelTrip(tripId);
 
     expect(result).toMatchObject({
-      id: tripId,
-      status: 'cancelled',
-      cancelledReservations: 1,
-      cancelledBookings: 3,
+      id: tripId, status: 'cancelled', cancelledReservations: 1,
+      fullyCancelledReservations: 0, partiallyCancelledReservations: 1,
+      cancelledBookings: 1, cancellationEmailsQueued: 1,
     });
-    expect(query).toHaveBeenCalledWith(expect.stringContaining('FOR UPDATE OF t'), [tripId]);
-    expect(query).toHaveBeenCalledWith(
-      expect.stringContaining('(trip_id = $1 OR reservation_id = ANY($2::uuid[]))'),
-      [tripId, [reservationId]],
+    expect(outbox.queueTripCancellation).toHaveBeenCalledWith(
+      expect.anything(),
+      'passenger@example.com',
+      reservationId,
+      expect.objectContaining({ tripId, reservationId, seats: [expect.objectContaining({ seatNumber: '1' })] }),
     );
     expect(query).toHaveBeenCalledWith(
-      expect.stringContaining("UPDATE trips SET status = 'cancelled'"),
+      expect.stringContaining("c.type = 'reserved'"),
       [tripId],
     );
+    const bookingUpdate = query.mock.calls.find(([sql]) => String(sql).includes('UPDATE bookings'));
+    expect(bookingUpdate?.[0]).toContain('WHERE trip_id = $1');
+    expect(bookingUpdate?.[0]).not.toContain('reservation_id = ANY');
+    expect(bookingUpdate?.[1]).toEqual([tripId]);
+    expect(outbox.kick).toHaveBeenCalled();
     expect(release).toHaveBeenCalled();
   });
 });

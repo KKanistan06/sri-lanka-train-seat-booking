@@ -51,9 +51,10 @@ export function ProfilePage() {
   });
 
   const cancelMutation = useMutation({
-    mutationFn: api.cancelReservation,
+    mutationFn: ({ reservationId, tripId }: { reservationId: string; tripId: string }) =>
+      api.cancelReservationJourney(reservationId, tripId),
     onSuccess: async () => {
-      setCancellationMessage('Reservation cancelled. It has moved to Cancelled bookings.');
+      setCancellationMessage('Selected journey cancelled. Any separately scheduled return journey remains active.');
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['reservations'] }),
         queryClient.invalidateQueries({ queryKey: ['availability'] }),
@@ -78,28 +79,31 @@ export function ProfilePage() {
     passwordMutation.mutate();
   };
 
-  const requestCancellation = (reservation: api.Reservation) => {
-    const firstJourney = reservation.journeys[0];
+  const requestCancellation = (
+    reservation: api.Reservation,
+    journey: api.Reservation['journeys'][number],
+  ) => {
     const confirmed = window.confirm(
-      `Cancel the complete reservation from ${firstJourney.from} to ${firstJourney.to} on ${formatScheduleDateTime(firstJourney.departs)}?\n\nAll passengers, seats, and return journeys in this reservation will be cancelled. This action cannot be undone.`,
+      `Cancel only ${journey.from} to ${journey.to} on ${formatScheduleDateTime(journey.departs)}?\n\nAll seats for this scheduled journey will be released. Any separately scheduled return journey remains active. This action cannot be undone.`,
     );
     if (!confirmed) return;
     setCancellationMessage(null);
-    cancelMutation.mutate(reservation.id);
+    cancelMutation.mutate({ reservationId: reservation.id, tripId: journey.tripId });
   };
 
   const reservations = reservationsQuery.data ?? [];
   const now = Date.now();
-  const upcomingReservations = reservations.filter(
-    (reservation) =>
-      reservation.status === 'confirmed' && reservationFirstDeparture(reservation) > now,
+  const upcomingReservations = reservations.filter((reservation) =>
+    reservation.journeys.some(
+      (journey) => journey.status === 'confirmed' && new Date(journey.departs).getTime() > now,
+    ),
   );
-  const pastReservations = reservations.filter(
-    (reservation) =>
-      reservation.status === 'confirmed' && reservationFirstDeparture(reservation) <= now,
+  const pastReservations = reservations.filter((reservation) =>
+    !upcomingReservations.includes(reservation) &&
+    reservation.journeys.some((journey) => journey.status === 'confirmed'),
   );
-  const cancelledReservations = reservations.filter(
-    (reservation) => reservation.status === 'cancelled',
+  const cancelledReservations = reservations.filter((reservation) =>
+    reservation.journeys.every((journey) => journey.status === 'cancelled'),
   );
 
   return (
@@ -181,8 +185,12 @@ export function ProfilePage() {
               title="Upcoming bookings"
               emptyMessage="No upcoming bookings."
               reservations={upcomingReservations}
-              onCancel={requestCancellation}
-              cancellingId={cancelMutation.isPending ? cancelMutation.variables : undefined}
+              onCancelJourney={requestCancellation}
+              cancellingKey={
+                cancelMutation.isPending && cancelMutation.variables
+                  ? `${cancelMutation.variables.reservationId}:${cancelMutation.variables.tripId}`
+                  : undefined
+              }
             />
             <ReservationSection
               title="Past bookings"
@@ -205,14 +213,17 @@ function ReservationSection({
   title,
   emptyMessage,
   reservations,
-  onCancel,
-  cancellingId,
+  onCancelJourney,
+  cancellingKey,
 }: {
   title: string;
   emptyMessage: string;
   reservations: api.Reservation[];
-  onCancel?: (reservation: api.Reservation) => void;
-  cancellingId?: string;
+  onCancelJourney?: (
+    reservation: api.Reservation,
+    journey: api.Reservation['journeys'][number],
+  ) => void;
+  cancellingKey?: string;
 }) {
   return (
     <div className="space-y-3">
@@ -228,8 +239,8 @@ function ReservationSection({
             <ReservationCard
               key={reservation.id}
               reservation={reservation}
-              onCancel={onCancel}
-              cancelling={cancellingId === reservation.id}
+              onCancelJourney={onCancelJourney}
+              cancellingKey={cancellingKey}
             />
           ))}
         </div>
@@ -240,12 +251,15 @@ function ReservationSection({
 
 function ReservationCard({
   reservation,
-  onCancel,
-  cancelling,
+  onCancelJourney,
+  cancellingKey,
 }: {
   reservation: api.Reservation;
-  onCancel?: (reservation: api.Reservation) => void;
-  cancelling: boolean;
+  onCancelJourney?: (
+    reservation: api.Reservation,
+    journey: api.Reservation['journeys'][number],
+  ) => void;
+  cancellingKey?: string;
 }) {
   return (
     <article className="border border-slate-200 rounded-md p-4 space-y-3">
@@ -268,47 +282,83 @@ function ReservationCard({
           className={
             reservation.status === 'cancelled'
               ? 'inline-flex self-start rounded-full bg-red-50 px-2 py-1 text-xs font-medium text-red-700'
-              : onCancel
-                ? 'inline-flex self-start rounded-full bg-emerald-50 px-2 py-1 text-xs font-medium text-emerald-700'
-                : 'inline-flex self-start rounded-full bg-slate-100 px-2 py-1 text-xs font-medium text-slate-600'
+              : reservation.status === 'partially_cancelled'
+                ? 'inline-flex self-start rounded-full bg-amber-50 px-2 py-1 text-xs font-medium text-amber-700'
+                : onCancelJourney
+                  ? 'inline-flex self-start rounded-full bg-emerald-50 px-2 py-1 text-xs font-medium text-emerald-700'
+                  : 'inline-flex self-start rounded-full bg-slate-100 px-2 py-1 text-xs font-medium text-slate-600'
           }
         >
-          {reservation.status === 'cancelled' ? 'Cancelled' : onCancel ? 'Upcoming' : 'Past'}
+          {reservation.status === 'cancelled'
+            ? 'Cancelled'
+            : reservation.status === 'partially_cancelled'
+              ? 'Partially cancelled'
+              : onCancelJourney
+                ? 'Upcoming'
+                : 'Past'}
         </span>
       </div>
 
-      {reservation.journeys.map((journey, index) => (
-        <div key={journey.tripId} className="text-sm text-slate-600 border-t border-slate-100 pt-3">
-          <p className="font-medium text-slate-700">
-            {index === 0 ? 'Outbound' : 'Return'} · {journey.trainName}
-          </p>
-          <p>
-            {formatScheduleDateTime(journey.departs)} · {journey.from} to {journey.to}
-          </p>
-          <p>
-            {classLabel(journey.travelClass)} · Seats{' '}
-            {journey.seats.map((seat) => `${seat.coachNumber}-${seat.seatNumber}`).join(', ')}
-          </p>
-        </div>
-      ))}
-
-      {onCancel && (
-        <button
-          type="button"
-          disabled={cancelling}
-          onClick={() => onCancel(reservation)}
-          className="border border-red-300 text-red-700 hover:bg-red-50 rounded-md px-3 py-1.5 text-sm disabled:opacity-50"
-        >
-          {cancelling ? 'Cancelling…' : 'Cancel reservation'}
-        </button>
-      )}
+      {reservation.journeys.map((journey, index) => {
+        const canCancel =
+          Boolean(onCancelJourney) &&
+          journey.status === 'confirmed' &&
+          new Date(journey.departs).getTime() > Date.now();
+        const cancelling = cancellingKey === `${reservation.id}:${journey.tripId}`;
+        return (
+          <div key={journey.tripId} className="text-sm text-slate-600 border-t border-slate-100 pt-3 space-y-2">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+              <div>
+                <p className="font-medium text-slate-700">
+                  {index === 0 ? 'Outbound' : 'Return'} · {journey.trainName}
+                </p>
+                <p>
+                  {formatScheduleDateTime(journey.departs)} · {journey.from} to {journey.to}
+                </p>
+                <p>{classLabel(journey.travelClass)}</p>
+              </div>
+              <span
+                className={
+                  journey.status === 'cancelled'
+                    ? 'inline-flex self-start rounded-full bg-red-50 px-2 py-1 text-xs font-medium text-red-700'
+                    : 'inline-flex self-start rounded-full bg-emerald-50 px-2 py-1 text-xs font-medium text-emerald-700'
+                }
+              >
+                {journey.status === 'cancelled' ? 'Cancelled' : 'Confirmed'}
+              </span>
+            </div>
+            <div className="space-y-1">
+              {journey.seats.map((seat) => (
+                <p key={seat.bookingId} className="text-xs">
+                  Seat {seat.coachNumber}-{seat.seatNumber} · Ticket{' '}
+                  <span className="font-mono break-all">{seat.ticketCode}</span>
+                </p>
+              ))}
+            </div>
+            {journey.status === 'cancelled' && (
+              <p className="text-xs text-red-700">
+                {journey.cancellationSource === 'trip'
+                  ? 'Cancelled because this scheduled train was cancelled. The ticket code remains the refund reference.'
+                  : 'Cancelled by the passenger.'}
+              </p>
+            )}
+            {canCancel && onCancelJourney && (
+              <button
+                type="button"
+                disabled={cancelling}
+                onClick={() => onCancelJourney(reservation, journey)}
+                className="border border-red-300 text-red-700 hover:bg-red-50 rounded-md px-3 py-1.5 text-sm disabled:opacity-50"
+              >
+                {cancelling ? 'Cancelling…' : `Cancel ${index === 0 ? 'outbound' : 'return'} journey`}
+              </button>
+            )}
+          </div>
+        );
+      })}
     </article>
   );
 }
 
-function reservationFirstDeparture(reservation: api.Reservation): number {
-  return Math.min(...reservation.journeys.map((journey) => new Date(journey.departs).getTime()));
-}
 
 function formatScheduleDateTime(value: string) {
   return new Intl.DateTimeFormat('en-LK', {

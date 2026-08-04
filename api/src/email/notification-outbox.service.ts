@@ -7,6 +7,7 @@ import {
   BookingEmailPayload,
   EmailDeliveryMode,
   EmailService,
+  TripCancellationEmailPayload,
 } from './email.service';
 
 const DISPATCH_INTERVAL_MS = 5_000;
@@ -28,10 +29,13 @@ export interface BookingEmailDelivery {
   acceptedAt: Date | string | null;
 }
 
+type OutboxMessageType = 'booking_confirmation' | 'trip_cancellation';
+
 interface ClaimedMessage {
   id: string;
+  message_type: OutboxMessageType;
   recipient_email: string;
-  payload: BookingEmailPayload;
+  payload: BookingEmailPayload | TripCancellationEmailPayload;
   attempts: number;
 }
 
@@ -69,13 +73,26 @@ export class NotificationOutboxService implements OnModuleInit, OnModuleDestroy 
     recipientEmail: string,
     payload: BookingEmailPayload,
   ): Promise<void> {
-    await client.query(
-      `INSERT INTO notification_outbox (
-         message_key, message_type, recipient_email, payload
-       ) VALUES ($1, 'booking_confirmation', $2, $3::jsonb)
-       ON CONFLICT (message_key) DO NOTHING`,
-      [`booking:${payload.reservationId}`, recipientEmail, JSON.stringify(payload)],
-    );
+    await this.queue(client, {
+      messageKey: `booking:${payload.reservationId}`,
+      messageType: 'booking_confirmation',
+      recipientEmail,
+      payload,
+    });
+  }
+
+  async queueTripCancellation(
+    client: PoolClient,
+    recipientEmail: string,
+    notificationKey: string,
+    payload: TripCancellationEmailPayload,
+  ): Promise<void> {
+    await this.queue(client, {
+      messageKey: `trip-cancel:${payload.tripId}:${notificationKey}`,
+      messageType: 'trip_cancellation',
+      recipientEmail,
+      payload,
+    });
   }
 
   /**
@@ -138,6 +155,24 @@ export class NotificationOutboxService implements OnModuleInit, OnModuleDestroy 
     };
   }
 
+  private async queue(
+    client: PoolClient,
+    input: {
+      messageKey: string;
+      messageType: OutboxMessageType;
+      recipientEmail: string;
+      payload: BookingEmailPayload | TripCancellationEmailPayload;
+    },
+  ): Promise<void> {
+    await client.query(
+      `INSERT INTO notification_outbox (
+         message_key, message_type, recipient_email, payload
+       ) VALUES ($1, $2, $3, $4::jsonb)
+       ON CONFLICT (message_key) DO NOTHING`,
+      [input.messageKey, input.messageType, input.recipientEmail, JSON.stringify(input.payload)],
+    );
+  }
+
   private async dispatchPending(): Promise<void> {
     if (this.running) return;
     this.running = true;
@@ -181,17 +216,23 @@ export class NotificationOutboxService implements OnModuleInit, OnModuleDestroy 
            attempts = outbox.attempts + 1
        FROM candidate
        WHERE outbox.id = candidate.id
-       RETURNING outbox.id, outbox.recipient_email, outbox.payload, outbox.attempts`,
+       RETURNING outbox.id, outbox.message_type, outbox.recipient_email,
+                 outbox.payload, outbox.attempts`,
       [claimToken, messageKey ?? null, STALE_CLAIM_MINUTES],
     );
     const message = claim.rows[0];
     if (!message) return false;
 
     try {
-      const acceptance = await this.email.sendBookingConfirmation(
-        message.recipient_email,
-        message.payload,
-      );
+      const acceptance = message.message_type === 'booking_confirmation'
+        ? await this.email.sendBookingConfirmation(
+            message.recipient_email,
+            message.payload as BookingEmailPayload,
+          )
+        : await this.email.sendTripCancellation(
+            message.recipient_email,
+            message.payload as TripCancellationEmailPayload,
+          );
       await this.pool.query(
         `UPDATE notification_outbox
          SET sent_at = now(), failed_at = NULL, last_error = NULL,
@@ -219,9 +260,9 @@ export class NotificationOutboxService implements OnModuleInit, OnModuleDestroy 
         [message.id, claimToken, exhausted, delaySeconds, this.safeFailure(error)],
       );
       if (exhausted) {
-        this.logger.error(`Booking email ${message.id} reached the retry limit`);
+        this.logger.error(`${message.message_type} email ${message.id} reached the retry limit`);
       } else {
-        this.logger.warn(`Booking email ${message.id} will be retried`);
+        this.logger.warn(`${message.message_type} email ${message.id} will be retried`);
       }
     }
     return true;

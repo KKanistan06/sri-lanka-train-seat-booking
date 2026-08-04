@@ -1,6 +1,7 @@
 import { Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { Pool } from 'pg';
 import { PG_POOL } from '../db/db.module';
+import { TicketService } from '../tickets/ticket.service';
 
 export interface OccupancyRow {
   coachNumber: string;
@@ -35,6 +36,37 @@ export interface TrainRevenuePage {
   totalRevenue: string;
 }
 
+
+export interface TicketVerification {
+  valid: true;
+  ticketCode: string;
+  verificationMethod: 'signed_qr' | 'ticket_code';
+  bookingId: string;
+  reservationId: string | null;
+  passenger: { name: string; email: string };
+  seat: { coachNumber: string; seatNumber: string; travelClass: string };
+  journey: {
+    tripId: string;
+    trainName: string;
+    serviceCode: string | null;
+    from: string;
+    to: string;
+    departureAt: string;
+    bookingStatus: 'confirmed' | 'cancelled';
+    tripStatus: 'scheduled' | 'departed' | 'cancelled';
+    cancellationSource: 'passenger' | 'trip' | null;
+    cancelledAt: string | null;
+  };
+  refund: {
+    policy: 'not_applicable' | 'passenger_cancellation' | 'railway_cancellation';
+    percentage: number;
+    fare: string;
+    eligibleAmount: string;
+    automaticRefundProcessed: false;
+    note: string;
+  };
+}
+
 export interface SystemSummary {
   routeCount: number;
   stationCount: number;
@@ -45,7 +77,10 @@ export interface SystemSummary {
 
 @Injectable()
 export class AdminService {
-  constructor(@Inject(PG_POOL) private readonly pool: Pool) {}
+  constructor(
+    @Inject(PG_POOL) private readonly pool: Pool,
+    private readonly tickets: TicketService,
+  ) {}
 
   /**
    * Per-seat occupancy for a trip: every reserved seat, with each of its
@@ -200,6 +235,95 @@ export class AdminService {
       scheduledTripCount: Number(row.scheduled_trip_count),
       passengerCount: Number(row.passenger_count),
       confirmedBookingCount: Number(row.confirmed_booking_count),
+    };
+  }
+
+
+  async verifyTicket(scannedValue: string): Promise<TicketVerification> {
+    const resolvedTicket = this.tickets.resolve(scannedValue);
+    const ticketCode = resolvedTicket.ticketCode;
+    const result = await this.pool.query<any>(
+      `SELECT
+         b.id AS booking_id, b.reservation_id, b.ticket_code, b.status AS booking_status,
+         b.fare, b.cancelled_at, b.cancellation_source,
+         u.email, u.first_name, u.last_name,
+         c.coach_number, c.travel_class, s.seat_number,
+         t.id AS trip_id, t.train_name, t.service_code, t.status AS trip_status,
+         origin_station.name AS from_name, destination_station.name AS to_name,
+         origin_stop.scheduled_departure AS departure_at
+       FROM bookings b
+       JOIN users u ON u.id = b.passenger_id
+       JOIN seats s ON s.id = b.seat_id
+       JOIN coaches c ON c.id = s.coach_id
+       JOIN trips t ON t.id = b.trip_id
+       JOIN stations origin_station
+         ON origin_station.route_id = t.route_id
+        AND origin_station.sequence_index = b.origin_sequence_index
+       JOIN stations destination_station
+         ON destination_station.route_id = t.route_id
+        AND destination_station.sequence_index = b.destination_sequence_index
+       JOIN trip_stop_times origin_stop
+         ON origin_stop.trip_id = t.id AND origin_stop.station_id = origin_station.id
+       WHERE b.ticket_code = $1`,
+      [ticketCode],
+    );
+    const row = result.rows[0];
+    if (!row) throw new NotFoundException('Ticket was not found');
+
+    const fare = Number(row.fare);
+    let percentage = 0;
+    let policy: TicketVerification['refund']['policy'] = 'not_applicable';
+    let note = 'The ticket is active; no refund calculation applies.';
+    if (row.booking_status === 'cancelled' && row.cancellation_source === 'trip') {
+      policy = 'railway_cancellation';
+      percentage = 100;
+      note = 'The railway cancelled this scheduled service. The affected seat fare is fully refund-eligible; payment processing remains manual in this build.';
+    } else if (row.booking_status === 'cancelled' && row.cancellation_source === 'passenger') {
+      policy = 'passenger_cancellation';
+      const cancellationTime = new Date(row.cancelled_at).getTime();
+      const departureTime = new Date(row.departure_at).getTime();
+      const hoursBeforeDeparture = (departureTime - cancellationTime) / 3_600_000;
+      percentage = hoursBeforeDeparture > 168 ? 75 : hoursBeforeDeparture >= 48 ? 50 : 0;
+      note = percentage > 0
+        ? `Passenger cancellation is eligible for ${percentage}% of this seat fare; service/convenience fees are excluded and payment processing remains manual in this build.`
+        : 'Passenger cancellation occurred less than 48 hours before departure, so this seat fare is not refund-eligible under the configured policy.';
+    }
+
+    return {
+      valid: true,
+      ticketCode: row.ticket_code,
+      verificationMethod: resolvedTicket.method,
+      bookingId: row.booking_id,
+      reservationId: row.reservation_id,
+      passenger: {
+        name: [row.first_name, row.last_name].filter(Boolean).join(' ') || 'Passenger',
+        email: row.email,
+      },
+      seat: {
+        coachNumber: row.coach_number,
+        seatNumber: row.seat_number,
+        travelClass: row.travel_class,
+      },
+      journey: {
+        tripId: row.trip_id,
+        trainName: row.train_name,
+        serviceCode: row.service_code,
+        from: row.from_name,
+        to: row.to_name,
+        departureAt: new Date(row.departure_at).toISOString(),
+        bookingStatus: row.booking_status,
+        tripStatus: row.trip_status,
+        cancellationSource: row.cancellation_source,
+        cancelledAt: row.cancelled_at ? new Date(row.cancelled_at).toISOString() : null,
+      },
+      refund: {
+        policy,
+        percentage,
+        fare: Number.isFinite(fare) ? fare.toFixed(2) : String(row.fare),
+        eligibleAmount: Number.isFinite(fare) ? (fare * percentage / 100).toFixed(2) : '0.00',
+        automaticRefundProcessed: false,
+        note,
+      },
     };
   }
 

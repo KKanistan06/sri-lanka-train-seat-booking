@@ -57,6 +57,16 @@ export class BookingsController {
     return this.bookingsService.listReservations(user.id);
   }
 
+
+  @Delete('reservations/:reservationId/trips/:tripId')
+  cancelReservationJourney(
+    @Param('reservationId', ParseUUIDPipe) reservationId: string,
+    @Param('tripId', ParseUUIDPipe) tripId: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.bookingsService.cancelReservationJourney(reservationId, tripId, user);
+  }
+
   @Delete('reservations/:reservationId')
   cancelReservation(
     @Param('reservationId', ParseUUIDPipe) reservationId: string,
