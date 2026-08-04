@@ -98,9 +98,11 @@ describe('Nationwide reference seed', () => {
         LIMIT 1
       ) destination_stop ON true
       JOIN stations destination_station ON destination_station.id = destination_stop.station_id
-      WHERE t.departure_date >= CURRENT_DATE
+      WHERE r.code = ANY($1::text[])
+        AND r.is_reference_data = true
+        AND t.departure_date >= CURRENT_DATE
       ORDER BY t.departure_date, t.service_code
-    `);
+    `, [ROUTES_WITH_PUBLISHED_SERVICES]);
 
     expect(new Set(rows.map((row) => row.code))).toEqual(
       new Set(ROUTES_WITH_PUBLISHED_SERVICES),

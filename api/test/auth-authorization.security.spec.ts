@@ -14,6 +14,7 @@ describe('Authentication and role isolation', () => {
   let adminToken: string;
   let passengerToken: string;
   const verificationCodes = new Map<string, string>();
+  const createdEmails = new Set<string>();
   const emailService = {
     sendVerificationOtp: async (email: string, otp: string) => {
       verificationCodes.set(email, otp);
@@ -26,8 +27,15 @@ describe('Authentication and role isolation', () => {
     }),
   };
 
+  function testEmail(prefix: string): string {
+    const email = `${prefix}-${randomUUID()}@test.local`;
+    createdEmails.add(email);
+    return email;
+  }
+
   async function registerPassenger(email: string) {
     const normalizedEmail = email.toLowerCase();
+    createdEmails.add(normalizedEmail);
     await request(app.getHttpServer())
       .post('/auth/register')
       .send({
@@ -58,7 +66,7 @@ describe('Authentication and role isolation', () => {
     await app.init();
 
     pool = new Pool({ connectionString: process.env.DATABASE_URL });
-    const adminEmail = `admin-${randomUUID()}@test.local`;
+    const adminEmail = testEmail('admin');
     const password = 'AdminTest123!';
     await pool.query(
       `INSERT INTO users (email, password_hash, role) VALUES ($1, $2, 'admin')`,
@@ -72,18 +80,65 @@ describe('Authentication and role isolation', () => {
     adminToken = adminLogin.body.accessToken;
 
     const passengerRegistration = await registerPassenger(
-      `passenger-${randomUUID()}@test.local`,
+      testEmail('passenger'),
     );
     passengerToken = passengerRegistration.body.accessToken;
   });
 
   afterAll(async () => {
+    const emails = [...createdEmails];
+    if (emails.length > 0) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query(
+          'DELETE FROM email_verification_challenges WHERE lower(email) = ANY($1::text[])',
+          [emails],
+        );
+        const users = await client.query<{ id: string }>(
+          'SELECT id FROM users WHERE lower(email) = ANY($1::text[])',
+          [emails],
+        );
+        const userIds = users.rows.map((row) => row.id);
+        if (userIds.length > 0) {
+          await client.query(
+            `DELETE FROM notification_outbox
+             WHERE message_key IN (
+               SELECT 'booking:' || id::text
+               FROM reservations
+               WHERE passenger_id = ANY($1::uuid[])
+             )`,
+            [userIds],
+          );
+          await client.query(
+            'DELETE FROM bookings WHERE passenger_id = ANY($1::uuid[])',
+            [userIds],
+          );
+          await client.query(
+            'DELETE FROM reservations WHERE passenger_id = ANY($1::uuid[])',
+            [userIds],
+          );
+          await client.query(
+            'DELETE FROM audit_logs WHERE actor_id = ANY($1::uuid[])',
+            [userIds],
+          );
+          await client.query('DELETE FROM users WHERE id = ANY($1::uuid[])', [userIds]);
+        }
+        await client.query('COMMIT');
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
+      }
+    }
+    verificationCodes.clear();
     await pool.end();
     await app.close();
   });
 
   it('returns no refresh token in JSON and sets an HttpOnly SameSite cookie', async () => {
-    const response = await registerPassenger(`cookie-${randomUUID()}@test.local`);
+    const response = await registerPassenger(testEmail('cookie'));
 
     expect(response.body.refreshToken).toBeUndefined();
     expect(response.body.user.role).toBe('passenger');
@@ -116,7 +171,7 @@ describe('Authentication and role isolation', () => {
   });
 
   it('rotates refresh tokens and revokes the session family when an old token is reused', async () => {
-    const registration = await registerPassenger(`rotation-${randomUUID()}@test.local`);
+    const registration = await registerPassenger(testEmail('rotation'));
     const firstCookie = registration.headers['set-cookie'][0].split(';')[0];
 
     const refreshed = await request(app.getHttpServer())
@@ -139,14 +194,14 @@ describe('Authentication and role isolation', () => {
       .send({
         firstName: 'Short',
         lastName: 'Password',
-        email: `short-${randomUUID()}@test.local`,
+        email: testEmail('short'),
         password: 'shortpass',
       })
       .expect(400);
   });
 
   it('does not create an account until the emailed OTP is verified', async () => {
-    const email = `otp-${randomUUID()}@test.local`;
+    const email = testEmail('otp');
     await request(app.getHttpServer())
       .post('/auth/register')
       .send({
@@ -170,7 +225,7 @@ describe('Authentication and role isolation', () => {
   });
 
   it('does not retain an OTP challenge or claim success when SMTP rejects delivery', async () => {
-    const email = `smtp-failure-${randomUUID()}@test.local`;
+    const email = testEmail('smtp-failure');
     const successfulSender = emailService.sendVerificationOtp;
     emailService.sendVerificationOtp = async () => {
       throw new ServiceUnavailableException('SMTP unavailable');
@@ -198,7 +253,7 @@ describe('Authentication and role isolation', () => {
   });
 
   it('rate-limits repeated registration-code requests for the same email', async () => {
-    const email = `cooldown-${randomUUID()}@test.local`;
+    const email = testEmail('cooldown');
     const body = {
       firstName: 'Rate',
       lastName: 'Limited',
@@ -211,7 +266,7 @@ describe('Authentication and role isolation', () => {
   });
 
   it('updates only the passenger profile and revokes old sessions after a password change', async () => {
-    const email = `profile-${randomUUID()}@test.local`;
+    const email = testEmail('profile');
     const currentPassword = 'Passenger123!';
     const newPassword = 'UpdatedPassenger123!';
     const registration = await registerPassenger(email);

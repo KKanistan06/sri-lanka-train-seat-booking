@@ -35,9 +35,10 @@ import { ProfileModule } from './profile/profile.module';
     AdminModule,
   ],
   providers: [
+    ThrottlerGuard,
     {
       provide: APP_GUARD,
-      useClass: ThrottlerGuard,
+      useExisting: ThrottlerGuard,
     },
   ],
 })

@@ -4,6 +4,7 @@ import { Test } from '@nestjs/testing';
 import { Pool } from 'pg';
 import request from 'supertest';
 import * as bcrypt from 'bcrypt';
+import { ThrottlerGuard } from '@nestjs/throttler';
 import { AppModule } from '../src/app.module';
 
 /**
@@ -25,9 +26,16 @@ import { AppModule } from '../src/app.module';
 describe('Bookings concurrency (GiST exclusion constraint)', () => {
   let app: INestApplication;
   let pool: Pool;
+  let tokenA: string;
+  let tokenB: string;
+  const createdRouteIds: number[] = [];
+  const createdUserIds: string[] = [];
 
   beforeAll(async () => {
-    const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(ThrottlerGuard)
+      .useValue({ canActivate: () => true })
+      .compile();
     app = moduleRef.createNestApplication();
     app.useGlobalPipes(
       new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }),
@@ -35,19 +43,95 @@ describe('Bookings concurrency (GiST exclusion constraint)', () => {
     await app.init();
 
     pool = new Pool({ connectionString: process.env.DATABASE_URL });
+
+    // Two reusable authenticated users are created once and shared across
+    // every test below. This suite overrides only the test application's
+    // throttler because it intentionally sends concurrent bursts to prove the
+    // database exclusion constraint; production throttling remains unchanged.
+    // Reusing the users also keeps fixture creation and cleanup small. This is
+    // safe because the exclusion constraint under test is scoped to
+    // (trip_id, seat_id, leg), not to
+    // which passenger is making the request -- two concurrent attempts
+    // conflict identically whether they come from the same token or two
+    // different ones, so a fixed pool of two tokens exercises the exact
+    // same concurrency behavior without hammering an unrelated endpoint.
+    [tokenA, tokenB] = await Promise.all([registerUser(), registerUser()]);
   });
 
   afterAll(async () => {
+    await cleanupFixtures();
     await pool.end();
     await app.close();
   });
 
+  async function cleanupFixtures() {
+    if (createdRouteIds.length === 0 && createdUserIds.length === 0) return;
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      if (createdUserIds.length > 0) {
+        await client.query(
+          `DELETE FROM notification_outbox
+           WHERE message_key IN (
+             SELECT 'booking:' || id::text
+             FROM reservations
+             WHERE passenger_id = ANY($1::uuid[])
+           )`,
+          [createdUserIds],
+        );
+        await client.query(
+          `DELETE FROM bookings
+           WHERE passenger_id = ANY($1::uuid[])
+              OR trip_id IN (
+                SELECT id FROM trips WHERE route_id = ANY($2::int[])
+              )`,
+          [createdUserIds, createdRouteIds],
+        );
+        await client.query(
+          'DELETE FROM reservations WHERE passenger_id = ANY($1::uuid[])',
+          [createdUserIds],
+        );
+        await client.query(
+          'DELETE FROM audit_logs WHERE actor_id = ANY($1::uuid[])',
+          [createdUserIds],
+        );
+        await client.query('DELETE FROM users WHERE id = ANY($1::uuid[])', [createdUserIds]);
+      }
+
+      if (createdRouteIds.length > 0) {
+        await client.query('DELETE FROM trips WHERE route_id = ANY($1::int[])', [
+          createdRouteIds,
+        ]);
+        await client.query('DELETE FROM coaches WHERE route_id = ANY($1::int[])', [
+          createdRouteIds,
+        ]);
+        await client.query(
+          'DELETE FROM segment_fares WHERE route_id = ANY($1::int[])',
+          [createdRouteIds],
+        );
+        await client.query('DELETE FROM stations WHERE route_id = ANY($1::int[])', [
+          createdRouteIds,
+        ]);
+        await client.query('DELETE FROM routes WHERE id = ANY($1::int[])', [createdRouteIds]);
+      }
+
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   async function createFixture(seatCount = 6) {
     const routeRes = await pool.query<{ id: number }>(
-      `INSERT INTO routes (name) VALUES ($1) RETURNING id`,
+      `INSERT INTO routes (name, is_reference_data) VALUES ($1, false) RETURNING id`,
       [`Test Route ${randomUUID()}`],
     );
     const routeId = routeRes.rows[0].id;
+    createdRouteIds.push(routeId);
 
     const stationNames = ['A', 'B', 'C', 'D'];
     for (let i = 0; i < stationNames.length; i++) {
@@ -129,11 +213,13 @@ describe('Bookings concurrency (GiST exclusion constraint)', () => {
   async function registerUser(): Promise<string> {
     const email = `user-${randomUUID()}@test.local`;
     const password = 'TestPass123!';
-    await pool.query(
+    const user = await pool.query<{ id: string }>(
       `INSERT INTO users (email, password_hash, role, first_name, last_name)
-       VALUES ($1, $2, 'passenger', 'Concurrency', 'Tester')`,
+       VALUES ($1, $2, 'passenger', 'Concurrency', 'Tester')
+       RETURNING id`,
       [email, await bcrypt.hash(password, 4)],
     );
+    createdUserIds.push(user.rows[0].id);
     const res = await request(app.getHttpServer())
       .post('/auth/login')
       .send({ email, password })
@@ -143,7 +229,6 @@ describe('Bookings concurrency (GiST exclusion constraint)', () => {
 
   it('allows exactly one of two concurrent overlapping bookings on the same seat', async () => {
     const { seatId, tripId } = await createFixture();
-    const [tokenA, tokenB] = await Promise.all([registerUser(), registerUser()]);
 
     const attempt = (token: string) =>
       request(app.getHttpServer())
@@ -159,7 +244,6 @@ describe('Bookings concurrency (GiST exclusion constraint)', () => {
 
   it('allows two concurrent bookings on the same seat for non-overlapping adjacent legs', async () => {
     const { seatId, tripId } = await createFixture();
-    const [tokenA, tokenB] = await Promise.all([registerUser(), registerUser()]);
 
     const legA = request(app.getHttpServer())
       .post(`/trips/${tripId}/bookings`)
@@ -179,7 +263,7 @@ describe('Bookings concurrency (GiST exclusion constraint)', () => {
 
   it('a retried request with the same idempotency key returns the original booking', async () => {
     const { seatId, tripId } = await createFixture();
-    const token = await registerUser();
+    const token = tokenA;
     const idempotencyKey = randomUUID();
 
     const first = await request(app.getHttpServer())
@@ -199,18 +283,17 @@ describe('Bookings concurrency (GiST exclusion constraint)', () => {
 
   it('rejects a leg where destination does not come after origin', async () => {
     const { seatId, tripId } = await createFixture();
-    const token = await registerUser();
 
     await request(app.getHttpServer())
       .post(`/trips/${tripId}/bookings`)
-      .set('Authorization', `Bearer ${token}`)
+      .set('Authorization', `Bearer ${tokenA}`)
       .send({ seatId, origin: 2, destination: 0, idempotencyKey: randomUUID() })
       .expect(400);
   });
 
   it('frees a segment for rebooking once the original booking is cancelled', async () => {
     const { seatId, tripId } = await createFixture();
-    const token = await registerUser();
+    const token = tokenA;
 
     const booked = await request(app.getHttpServer())
       .post(`/trips/${tripId}/bookings`)
@@ -232,7 +315,6 @@ describe('Bookings concurrency (GiST exclusion constraint)', () => {
 
   it('atomically allows only one overlapping two-seat reservation', async () => {
     const { seatIds, tripId } = await createFixture();
-    const [tokenA, tokenB] = await Promise.all([registerUser(), registerUser()]);
     const attempt = (token: string) =>
       request(app.getHttpServer())
         .post('/reservations')
@@ -256,7 +338,6 @@ describe('Bookings concurrency (GiST exclusion constraint)', () => {
 
   it('allows concurrent multi-seat reservations on adjacent non-overlapping segments', async () => {
     const { seatIds, tripId } = await createFixture();
-    const [tokenA, tokenB] = await Promise.all([registerUser(), registerUser()]);
     const reserve = (token: string, origin: number, destination: number) =>
       request(app.getHttpServer())
         .post('/reservations')
@@ -277,7 +358,7 @@ describe('Bookings concurrency (GiST exclusion constraint)', () => {
 
   it('accepts at most five seats in one reservation', async () => {
     const { seatIds, tripId } = await createFixture();
-    const token = await registerUser();
+    const token = tokenA;
     const accepted = await request(app.getHttpServer())
       .post('/reservations')
       .set('Authorization', `Bearer ${token}`)
@@ -308,7 +389,6 @@ describe('Bookings concurrency (GiST exclusion constraint)', () => {
 
   it('releases every cancelled multi-seat segment while preserving adjacent bookings', async () => {
     const { seatIds, tripId } = await createFixture();
-    const [tokenA, tokenB] = await Promise.all([registerUser(), registerUser()]);
     const selectedSeats = seatIds.slice(0, 2);
 
     const original = await request(app.getHttpServer())
@@ -350,7 +430,6 @@ describe('Bookings concurrency (GiST exclusion constraint)', () => {
   it('commits outbound and return seats together or rolls back the complete reservation', async () => {
     const { seatIds, tripId: outboundTripId, routeId } = await createFixture();
     const returnTripId = await createReverseTrip(routeId);
-    const [tokenA, tokenB] = await Promise.all([registerUser(), registerUser()]);
 
     await request(app.getHttpServer())
       .post('/reservations')

@@ -22,12 +22,19 @@ const payload = (reservationId: string) => ({
 
 describe('Notification outbox delivery state', () => {
   let pool: Pool;
+  const createdMessageKeys: string[] = [];
 
   beforeAll(() => {
     pool = new Pool({ connectionString: process.env.DATABASE_URL });
   });
 
   afterAll(async () => {
+    if (createdMessageKeys.length > 0) {
+      await pool.query(
+        'DELETE FROM notification_outbox WHERE message_key = ANY($1::text[])',
+        [createdMessageKeys],
+      );
+    }
     await pool.end();
   });
 
@@ -41,12 +48,14 @@ describe('Notification outbox delivery state', () => {
   }
 
   async function insertMessage(reservationId: string, recipient: string) {
+    const messageKey = `booking:${reservationId}`;
     await pool.query(
       `INSERT INTO notification_outbox (
          message_key, message_type, recipient_email, payload
        ) VALUES ($1, 'booking_confirmation', $2, $3::jsonb)`,
-      [`booking:${reservationId}`, recipient, JSON.stringify(payload(reservationId))],
+      [messageKey, recipient, JSON.stringify(payload(reservationId))],
     );
+    createdMessageKeys.push(messageKey);
   }
 
   it('marks accepted SMTP mail as accepted and immediately redacts its PII payload', async () => {
