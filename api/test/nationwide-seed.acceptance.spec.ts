@@ -37,6 +37,25 @@ const DEFAULT_REFERENCE_SERVICE_PAIRS = [
   ['PUTTALAM', '808'],
 ] as const;
 
+const PUBLISHED_REFERENCE_SERVICE_PAIRS = [
+  ['MAIN', '1005'],
+  ['MAIN', '1006'],
+  ['NORTHERN', '4077'],
+  ['NORTHERN', '4078'],
+  ['BATTICALOA', '6011'],
+  ['BATTICALOA', '6012'],
+  ['TRINCOMALEE', '7083'],
+  ['TRINCOMALEE', '7084'],
+  ['COAST', '8005'],
+  ['COAST', '8057'],
+  ['KV', '9255'],
+  ['KV', '9655'],
+  ['TALAIMANNAR', '5003'],
+  ['TALAIMANNAR', '5004'],
+  ['PUTTALAM', '425'],
+  ['PUTTALAM', '808'],
+] as const;
+
 
 describe('Nationwide reference seed', () => {
   let pool: Pool;
@@ -84,17 +103,31 @@ describe('Nationwide reference seed', () => {
   });
 
   it('keeps exactly ten default future service entries without deleting protected booked schedules', async () => {
-    const valuesSql = DEFAULT_REFERENCE_SERVICE_PAIRS
+    const expectedValuesSql = DEFAULT_REFERENCE_SERVICE_PAIRS
       .map((_, index) => `($${index * 2 + 1}::text, $${index * 2 + 2}::text)`)
       .join(', ');
-    const values = DEFAULT_REFERENCE_SERVICE_PAIRS.flat();
+    const publishedOffset = DEFAULT_REFERENCE_SERVICE_PAIRS.length * 2;
+    const publishedValuesSql = PUBLISHED_REFERENCE_SERVICE_PAIRS
+      .map((_, index) =>
+        `($${publishedOffset + index * 2 + 1}::text, ` +
+        `$${publishedOffset + index * 2 + 2}::text)`,
+      )
+      .join(', ');
+    const values = [
+      ...DEFAULT_REFERENCE_SERVICE_PAIRS.flat(),
+      ...PUBLISHED_REFERENCE_SERVICE_PAIRS.flat(),
+    ];
 
     const { rows } = await pool.query<{
       default_service_count: number;
+      unbooked_future_count: number;
       unbooked_extra_count: number;
     }>(`
       WITH expected(route_code, service_code) AS (
-        VALUES ${valuesSql}
+        VALUES ${expectedValuesSql}
+      ),
+      published(route_code, service_code) AS (
+        VALUES ${publishedValuesSql}
       )
       SELECT
         (
@@ -115,6 +148,21 @@ describe('Nationwide reference seed', () => {
           SELECT COUNT(*)::int
           FROM trips t
           JOIN routes r ON r.id = t.route_id
+          JOIN published p
+            ON p.route_code = r.code AND p.service_code = t.service_code
+          WHERE r.is_reference_data = true
+            AND t.status = 'scheduled'
+            AND t.departure_date >= CURRENT_DATE
+            AND NOT EXISTS (
+              SELECT 1 FROM bookings b WHERE b.trip_id = t.id
+            )
+        ) AS unbooked_future_count,
+        (
+          SELECT COUNT(*)::int
+          FROM trips t
+          JOIN routes r ON r.id = t.route_id
+          JOIN published p
+            ON p.route_code = r.code AND p.service_code = t.service_code
           LEFT JOIN expected e
             ON e.route_code = r.code AND e.service_code = t.service_code
           WHERE r.is_reference_data = true
@@ -128,6 +176,7 @@ describe('Nationwide reference seed', () => {
     `, values);
 
     expect(rows[0].default_service_count).toBe(10);
+    expect(rows[0].unbooked_future_count).toBe(10);
     expect(rows[0].unbooked_extra_count).toBe(0);
   });
 

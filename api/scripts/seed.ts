@@ -14,7 +14,7 @@ const RESERVED_COACHES = 3;
 const UNRESERVED_COACHES = 5;
 const SEATS_PER_RESERVED_COACH = 48;
 const REFERENCE_FARE_PER_SEGMENT_LKR = '100.00';
-const REFERENCE_DAYS_AHEAD = 14;
+const DEFAULT_REFERENCE_TRIP_COUNT = 10;
 
 const NETWORK_REPORT_SOURCE =
   'https://www.railway.gov.lk/web/images/pdf/admin%20report_2023.pdf';
@@ -405,6 +405,177 @@ const SERVICES_BY_ROUTE: Record<string, ServiceSeed[]> = {
   ],
 };
 
+
+interface PlannedTrip {
+  routeCode: string;
+  departureDate: string;
+  service: ServiceSeed;
+}
+
+/**
+ * Keep the default database small and useful for assessment/demo flows.
+ * Ten future trip instances cover every corridor that has a published
+ * service, while retaining both directions for the Northern and Puttalam
+ * examples used by the acceptance tests.
+ */
+const DEFAULT_SERVICE_PLAN: Array<{ routeCode: string; serviceCode: string }> = [
+  { routeCode: 'MAIN', serviceCode: '1005' },
+  { routeCode: 'NORTHERN', serviceCode: '4077' },
+  { routeCode: 'NORTHERN', serviceCode: '4078' },
+  { routeCode: 'BATTICALOA', serviceCode: '6011' },
+  { routeCode: 'TRINCOMALEE', serviceCode: '7083' },
+  { routeCode: 'COAST', serviceCode: '8005' },
+  { routeCode: 'KV', serviceCode: '9255' },
+  { routeCode: 'TALAIMANNAR', serviceCode: '5003' },
+  { routeCode: 'PUTTALAM', serviceCode: '425' },
+  { routeCode: 'PUTTALAM', serviceCode: '808' },
+];
+
+function dateFromNow(days: number): string {
+  const value = new Date();
+  value.setUTCDate(value.getUTCDate() + days);
+  return value.toISOString().slice(0, 10);
+}
+
+function nextOperatingDate(service: ServiceSeed): string {
+  for (let daysAhead = 1; daysAhead <= 14; daysAhead++) {
+    const candidate = dateFromNow(daysAhead);
+    if (operatesOn(service, candidate)) return candidate;
+  }
+  throw new Error(`No operating date found for service ${service.serviceCode}`);
+}
+
+function buildDefaultTripPlan(): PlannedTrip[] {
+  const planned = DEFAULT_SERVICE_PLAN.map(({ routeCode, serviceCode }) => {
+    const service = (SERVICES_BY_ROUTE[routeCode] ?? []).find(
+      (candidate) => candidate.serviceCode === serviceCode,
+    );
+    if (!service) {
+      throw new Error(`Default service ${routeCode}/${serviceCode} is not configured`);
+    }
+    return {
+      routeCode,
+      departureDate: nextOperatingDate(service),
+      service,
+    };
+  });
+
+  if (planned.length !== DEFAULT_REFERENCE_TRIP_COUNT) {
+    throw new Error(
+      `Expected ${DEFAULT_REFERENCE_TRIP_COUNT} default trips, received ${planned.length}`,
+    );
+  }
+  return planned;
+}
+
+function configuredReferenceServicePairs(): Array<{ routeCode: string; serviceCode: string }> {
+  return Object.entries(SERVICES_BY_ROUTE).flatMap(([routeCode, services]) =>
+    services.map((service) => ({ routeCode, serviceCode: service.serviceCode })),
+  );
+}
+
+async function pruneUnbookedUpcomingReferenceTrips(client: PoolClient) {
+  const publishedServices = configuredReferenceServicePairs();
+  const valuesSql = publishedServices
+    .map((_, index) => `($${index * 2 + 1}::text, $${index * 2 + 2}::text)`)
+    .join(', ');
+  const values = publishedServices.flatMap((service) => [
+    service.routeCode,
+    service.serviceCode,
+  ]);
+
+  const result = await client.query(
+    `WITH published(route_code, service_code) AS (
+       VALUES ${valuesSql}
+     )
+     DELETE FROM trips t
+     USING routes r
+     WHERE t.route_id = r.id
+       AND r.is_reference_data = true
+       AND t.status = 'scheduled'
+       AND t.departure_date >= CURRENT_DATE
+       AND EXISTS (
+         SELECT 1
+         FROM published p
+         WHERE p.route_code = r.code
+           AND p.service_code = t.service_code
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM bookings b WHERE b.trip_id = t.id
+       )`,
+    values,
+  );
+  if ((result.rowCount ?? 0) > 0) {
+    console.log(`[seed] removed ${result.rowCount} unbooked future reference schedules`);
+  }
+}
+
+async function pruneUnexpectedUnbookedUpcomingReferenceTrips(
+  client: PoolClient,
+  plannedTrips: PlannedTrip[],
+) {
+  const publishedServices = configuredReferenceServicePairs();
+  const expectedValuesSql = plannedTrips
+    .map((_, index) =>
+      `($${index * 3 + 1}::text, $${index * 3 + 2}::text, $${index * 3 + 3}::date)`,
+    )
+    .join(', ');
+  const publishedParameterOffset = plannedTrips.length * 3;
+  const publishedValuesSql = publishedServices
+    .map((_, index) =>
+      `($${publishedParameterOffset + index * 2 + 1}::text, ` +
+      `$${publishedParameterOffset + index * 2 + 2}::text)`,
+    )
+    .join(', ');
+  const expectedValues = plannedTrips.flatMap((trip) => [
+    trip.routeCode,
+    trip.service.serviceCode,
+    trip.departureDate,
+  ]);
+  const publishedValues = publishedServices.flatMap((service) => [
+    service.routeCode,
+    service.serviceCode,
+  ]);
+
+  const result = await client.query(
+    `WITH expected(route_code, service_code, departure_date) AS (
+       VALUES ${expectedValuesSql}
+     ),
+     published(route_code, service_code) AS (
+       VALUES ${publishedValuesSql}
+     )
+     DELETE FROM trips t
+     USING routes r
+     WHERE t.route_id = r.id
+       AND r.is_reference_data = true
+       AND t.status = 'scheduled'
+       AND t.departure_date >= CURRENT_DATE
+       AND EXISTS (
+         SELECT 1
+         FROM published p
+         WHERE p.route_code = r.code
+           AND p.service_code = t.service_code
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM bookings b WHERE b.trip_id = t.id
+       )
+       AND NOT EXISTS (
+         SELECT 1
+         FROM expected e
+         WHERE e.route_code = r.code
+           AND e.service_code = t.service_code
+           AND e.departure_date = t.departure_date
+       )`,
+    [...expectedValues, ...publishedValues],
+  );
+
+  if ((result.rowCount ?? 0) > 0) {
+    console.log(
+      `[seed] removed ${result.rowCount} unexpected unbooked future reference schedules`,
+    );
+  }
+}
+
 async function upsertRoute(client: PoolClient, routeSeed: RouteSeed): Promise<number> {
   const dataSource = [
     NETWORK_REPORT_SOURCE,
@@ -516,7 +687,7 @@ async function seedScheduledTrip(
   }
 }
 
-async function seedRoute(client: PoolClient, routeSeed: RouteSeed, tripDates: string[]) {
+async function seedRoute(client: PoolClient, routeSeed: RouteSeed, plannedTrips: PlannedTrip[]) {
   const routeId = await upsertRoute(client, routeSeed);
 
   for (let index = 0; index < routeSeed.stations.length; index++) {
@@ -581,15 +752,11 @@ async function seedRoute(client: PoolClient, routeSeed: RouteSeed, tripDates: st
     );
   }
 
-  const services = SERVICES_BY_ROUTE[routeSeed.code] ?? [];
-  let scheduledTripCount = 0;
-  for (const departureDate of tripDates) {
-    for (const service of services) {
-      if (!operatesOn(service, departureDate)) continue;
-      await seedScheduledTrip(client, routeId, departureDate, service);
-      scheduledTripCount += 1;
-    }
+  const routeTrips = plannedTrips.filter((trip) => trip.routeCode === routeSeed.code);
+  for (const trip of routeTrips) {
+    await seedScheduledTrip(client, routeId, trip.departureDate, trip.service);
   }
+  const scheduledTripCount = routeTrips.length;
 
   console.log(
     `[seed] ${routeSeed.code}: ${routeSeed.stations.length} stations, ${scheduledTripCount} scheduled trips`,
@@ -667,23 +834,21 @@ export async function seedDatabase(options: { reset?: boolean } = {}) {
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is not set');
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
   const client = await pool.connect();
-  const dateFromNow = (days: number) => {
-    const value = new Date();
-    value.setUTCDate(value.getUTCDate() + days);
-    return value.toISOString().slice(0, 10);
-  };
-  const tripDates = Array.from({ length: REFERENCE_DAYS_AHEAD }, (_, index) =>
-    dateFromNow(index + 1),
-  );
+  const plannedTrips = buildDefaultTripPlan();
 
   try {
     await client.query('BEGIN');
     if (options.reset) await resetReferenceData(client);
-    for (const routeSeed of ROUTES) await seedRoute(client, routeSeed, tripDates);
+    await pruneUnbookedUpcomingReferenceTrips(client);
+    for (const routeSeed of ROUTES) await seedRoute(client, routeSeed, plannedTrips);
+    // Run a second, plan-aware cleanup after every configured route has been
+    // marked as reference data. This removes schedules left by older seed
+    // versions while preserving any trip that already has passenger bookings.
+    await pruneUnexpectedUnbookedUpcomingReferenceTrips(client, plannedTrips);
     await seedAdminAccount(client);
     await client.query('COMMIT');
     console.log(
-      `[seed] complete: ${ROUTES.length} nationwide corridors and ${Object.values(SERVICES_BY_ROUTE).flat().length} published service definitions. Intermediate stop times and fares remain reference data.`,
+      `[seed] complete: ${ROUTES.length} nationwide corridors, ${Object.values(SERVICES_BY_ROUTE).flat().length} published service definitions, and ${plannedTrips.length} default scheduled trips. Intermediate stop times and fares remain reference data.`,
     );
   } catch (error) {
     await client.query('ROLLBACK');
