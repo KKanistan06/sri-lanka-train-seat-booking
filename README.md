@@ -628,21 +628,40 @@ system. Before selling real tickets:
 
 ## Challenges Faced
 
-> This section needs your own specifics before submission — it's a required part of the brief,
-> and a reviewer can tell the difference between a genuine account and a generic one. The items
-> below are scaffolding based on where this design is objectively hardest; replace each with
-> what actually gave you trouble and how you resolved it.
-
-- Getting the exclusion-constraint semantics right once return journeys and multi-seat
-  reservations meant *several* segment ranges had to commit or fail together, not just one —
-  what was the actual failure mode you hit before landing on the current transaction shape?
-- Designing email delivery to report state honestly (`accepted` / `pending` / `retrying` /
-  `failed`) instead of always claiming success — what made you land on the outbox pattern
-  specifically, and what did the naive version look like first?
-- Keeping non-overlapping-segment correctness intact while layering on multi-seat and
-  return-journey booking, without accidentally widening what a single transaction locks.
-- Deciding what to defer (the distributed limiter) versus what couldn't wait (refresh token
-  reuse detection) — what was the actual judgment call there?
+- **Enforcing segment-level booking correctness under concurrency.** I found that PostgreSQL's
+  GiST exclusion constraint correctly rejected overlapping seat ranges, but concurrent requests
+  could also produce deadlock (`40P01`) or serialization (`40001`) errors. I kept the database
+  constraint as the source of truth, rolled back failed transactions, and mapped these expected
+  concurrency outcomes to a controlled `409 Conflict` instead of exposing a `500` error or
+  allowing a partial reservation.
+- **Keeping multi-seat and return reservations atomic.** I needed several seat allocations and,
+  where applicable, both journeys to commit together without blocking valid adjacent-segment
+  reuse. I handled the reservation, seat bookings, fare snapshot, and notification-outbox record
+  inside one transaction, while keeping separately scheduled outbound and return trains
+  independently cancellable after booking.
+- **Preventing tests and repeated seeds from polluting the persistent database.** During local and
+  CI testing, authentication throttles produced `429` responses and test fixtures left additional
+  users, routes, and schedules behind. I preserved the real production limits, disabled
+  throttling only inside the concurrency test application, added targeted fixture cleanup, and
+  made the seed prune only unexpected unbooked future reference schedules while preserving
+  booked and administrator-created trips. This also allowed me to keep the default timetable at
+  ten future trips without deleting protected passenger data.
+- **Reporting email delivery and cancellation states honestly.** A simple synchronous email call
+  could either delay the booking transaction or claim success when delivery had not actually
+  completed. I used a durable outbox, separated booking success from notification status, added
+  retry handling, and limited train-cancellation emails to passengers holding reserved seats on
+  the affected schedule. I also removed SMTP-specific and localhost messages from the passenger
+  interface in favour of clear success, warning, and error feedback.
+- **Supporting real journey timing and ticket identification.** Overnight trains initially relied
+  only on clock times, which made next-day arrivals ambiguous. I changed schedule creation to use
+  explicit departure and arrival dates and times, including after-midnight passenger searches.
+  I also added a signed QR ticket for each reserved seat and an administrator verification view,
+  so the exact train, station pair, coach, seat, cancellation state, and refund eligibility can
+  be identified without treating a QR code as proof that a payment refund was completed.
+- **Presenting occupancy in a way that matches segment-based resale.** A whole-trip occupancy
+  total did not explain when the same physical seat could be reused. I changed the administrator
+  view to show only the origin-to-destination pairs that were actually booked, with coach and seat
+  visuals for the selected pair, instead of generating every intermediate station segment.
 
 ## Extra Credit Features
 
